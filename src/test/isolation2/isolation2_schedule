@@ -307,6 +307,7 @@ test: restore_memory_accounting_default
 test: runaway_query
 
 test: distributed_transactions
+test: prepare_record_desc
 
 # Test for tablespace
 test: concurrent_drop_truncate_tablespace
@@ -335,6 +336,7 @@ test: spilling_hashagg
 test: local_directory_table_mixed
 test: stat_activity_extended
 test: sharedsnapshot
+test: sharedsnapshot_dsm_error
 # test pg_export_snapshot with distributed snapshot functionality
 test: export_distributed_snapshot
 
