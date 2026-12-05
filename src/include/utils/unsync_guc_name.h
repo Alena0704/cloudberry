@@ -468,6 +468,9 @@
 		"optimizer_force_expanded_distinct_aggs",
 		"optimizer_force_multistage_agg",
 		"optimizer_force_three_stage_scalar_dqa",
+		"optimizer_jit_above_cost",
+		"optimizer_jit_inline_above_cost",
+		"optimizer_jit_optimize_above_cost",
 		"optimizer_join_arity_for_associativity_commutativity",
 		"optimizer_join_order",
 		"optimizer_join_order_threshold",
@@ -620,6 +623,7 @@
 		"track_activities",
 		"track_activity_query_size",
 		"track_commit_timestamp",
+		"track_cost_delay_timing", /* instance-local, like track_io_timing */
 		"track_counts",
 		"track_functions",
 		"track_io_timing",
