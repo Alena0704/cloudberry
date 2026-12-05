@@ -547,6 +547,8 @@ GetAOCSSSegFilesTotalsWithProj(Relation parentrel,
 		{
 			totals->totaltuples += allseg[s]->total_tupcount;
 		}
+		else
+			totals->awaiting_drop_segments++;
 		totals->totalvarblocks += allseg[s]->varblockcount;
 		totals->totalfilesegs++;
 	}
@@ -1165,6 +1167,17 @@ aocsvpinfo_decode(PG_FUNCTION_ARGS)
 	int			i = PG_GETARG_INT32(1);
 	int			j = PG_GETARG_INT32(2);
 	int64		result;
+	Size		entryCount;
+
+	if (VARSIZE(vpinfo) < offsetof(AOCSVPInfo, entry))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid aocsvpinfo length")));
+
+	entryCount = (VARSIZE(vpinfo) - offsetof(AOCSVPInfo, entry)) /
+		sizeof(AOCSVPInfoEntry);
+	if (vpinfo->nEntry < 0 || (Size) vpinfo->nEntry > entryCount)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid aocsvpinfo entry count")));
 
 	if (i < 0 || i >= vpinfo->nEntry)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
