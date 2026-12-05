@@ -52,7 +52,9 @@
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xloginsert.h"
+#include "catalog/dependency.h"
 #include "catalog/index.h"
+#include "catalog/pg_depend.h"
 #include "catalog/storage.h"
 #include "commands/dbcommands.h"
 #include "commands/progress.h"
@@ -67,11 +69,13 @@
 #include "storage/freespace.h"
 #include "storage/lmgr.h"
 #include "tcop/tcopprot.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/pg_rusage.h"
 #include "utils/timestamp.h"
 
+#include "catalog/gp_distribution_policy.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_namespace.h"
 #include "cdb/cdbappendonlyam.h"
@@ -166,6 +170,7 @@ typedef struct LVRelState
 
 	/* Aggressive VACUUM? (must set relfrozenxid >= FreezeLimit) */
 	bool		aggressive;
+	bool		freeze_age_vacuum; /* aggressive before DISABLE_PAGE_SKIPPING */
 	/* Use visibility map to skip? (disabled by DISABLE_PAGE_SKIPPING) */
 	bool		skipwithvm;
 	/* Consider index vacuuming bypass optimization? */
@@ -207,6 +212,7 @@ typedef struct LVRelState
 	BlockNumber removed_pages;	/* # pages removed by relation truncation */
 	BlockNumber frozen_pages;	/* # pages with newly frozen tuples */
 	BlockNumber lpdead_item_pages;	/* # pages with LP_DEAD items */
+	BlockNumber dead_pages;		/* # pages with not-yet-removable tuples */
 	BlockNumber missed_dead_pages;	/* # pages with missed dead tuples */
 	BlockNumber nonempty_pages; /* actually, last nonempty page + 1 */
 
@@ -225,6 +231,13 @@ typedef struct LVRelState
 	int64		live_tuples;	/* # live tuples remaining */
 	int64		recently_dead_tuples;	/* # dead, but not yet removable */
 	int64		missed_dead_tuples; /* # removable, but not removed */
+
+	/*
+	 * Total index resource usage, including parallel-worker usage merged into
+	 * the leader, subtracted from the heap report to avoid double-counting (see
+	 * accumulate_heap_vacuum_statistics).
+	 */
+	PgStat_CommonCounts *extVacReportIdx;
 } LVRelState;
 
 /*
@@ -312,6 +325,210 @@ static void update_vacuum_error_info(LVRelState *vacrel,
 static void restore_vacuum_error_info(LVRelState *vacrel,
 									  const LVSavedErrInfo *saved_vacrel);
 
+/* Extended vacuum statistics functions */
+
+/*
+ * extvac_stats_start - Allocate and snapshot extended instrumentation.
+ *
+ * Return NULL without allocating anything unless VERBOSE is requested.
+ * The caller frees a non-NULL result after reporting the phase, or its
+ * vacuum memory context cleans it up on error.
+ */
+LVExtStatCounters *
+extvac_stats_start(Relation rel, bool verbose)
+{
+	LVExtStatCounters *counters;
+
+	if (!verbose)
+		return NULL;
+
+	counters = palloc0(sizeof(LVExtStatCounters));
+	counters->walusage = pgWalUsage;
+	counters->bufusage = pgBufferUsage;
+
+	if (rel->pgstat_info && pgstat_track_counts)
+	{
+		counters->blocks_fetched = rel->pgstat_info->counts.blocks_fetched;
+		counters->blocks_hit = rel->pgstat_info->counts.blocks_hit;
+	}
+	return counters;
+}
+
+/*
+ * extvac_stats_end - Diff resource usage since extvac_stats_start into report.
+ */
+void
+extvac_stats_end(Relation rel, LVExtStatCounters * counters,
+				 PgStat_CommonCounts * report)
+{
+	WalUsage	walusage;
+	BufferUsage bufusage;
+
+	memset(&walusage, 0, sizeof(WalUsage));
+	WalUsageAccumDiff(&walusage, &pgWalUsage, &counters->walusage);
+	memset(&bufusage, 0, sizeof(BufferUsage));
+	BufferUsageAccumDiff(&bufusage, &pgBufferUsage, &counters->bufusage);
+
+	report->total_blks_read = bufusage.local_blks_read + bufusage.shared_blks_read;
+	report->total_blks_hit = bufusage.local_blks_hit + bufusage.shared_blks_hit;
+	report->total_blks_dirtied = bufusage.local_blks_dirtied + bufusage.shared_blks_dirtied;
+	report->total_blks_written = bufusage.local_blks_written + bufusage.shared_blks_written;
+	/* PostgreSQL 16 keeps a single timer for shared and local blocks */
+	report->blk_read_time = INSTR_TIME_GET_MILLISEC(bufusage.blk_read_time);
+	report->blk_write_time = INSTR_TIME_GET_MILLISEC(bufusage.blk_write_time);
+	report->wal_records = walusage.wal_records;
+	report->wal_fpi = walusage.wal_fpi;
+	report->wal_bytes = walusage.wal_bytes;
+
+	if (rel->pgstat_info && pgstat_track_counts)
+	{
+		report->blks_fetched = rel->pgstat_info->counts.blocks_fetched - counters->blocks_fetched;
+		report->blks_hit = rel->pgstat_info->counts.blocks_hit - counters->blocks_hit;
+	}
+}
+
+/*
+ * Print resource measurements for VACUUM VERBOSE.
+ */
+void
+extvac_stats_log(Relation rel, const char *phase, const PgStat_CommonCounts *report)
+{
+	StringInfoData buf;
+
+	initStringInfo(&buf);
+	appendStringInfo(&buf, _("vacuum resource usage for \"%s.%s\" (%s):\n"),
+					 get_namespace_name(RelationGetNamespace(rel)),
+					 RelationGetRelationName(rel), phase);
+	appendStringInfo(&buf,
+					 _("buffer usage: %lld hits, %lld misses, %lld dirtied, %lld written\n"),
+					 (long long) report->total_blks_hit,
+					 (long long) report->total_blks_read,
+					 (long long) report->total_blks_dirtied,
+					 (long long) report->total_blks_written);
+	if (pgstat_track_counts)
+		appendStringInfo(&buf, _("relation buffer usage: %lld hits, %lld misses\n"),
+						 (long long) report->blks_hit,
+						 (long long) (report->blks_fetched - report->blks_hit));
+	appendStringInfo(&buf,
+					 _("WAL usage: %lld records, %lld full page images, %llu bytes\n"),
+					 (long long) report->wal_records,
+					 (long long) report->wal_fpi,
+					 (unsigned long long) report->wal_bytes);
+	if (track_io_timing)
+		appendStringInfo(&buf, _("I/O timings: read: %.3f ms, write: %.3f ms\n"),
+						 report->blk_read_time, report->blk_write_time);
+
+	ereport(INFO, (errmsg_internal("%s", buf.data)));
+	pfree(buf.data);
+}
+
+/*
+ * Build the heap-specific part of the extended vacuum report from the
+ * counters gathered in vacrel.
+ */
+static void
+accumulate_heap_vacuum_statistics(LVRelState *vacrel, PgStat_VacuumRelationCounts * extVacStats)
+{
+	/*
+	 * Subtract index work, including worker usage merged into the leader by
+	 * InstrAccumParallelQuery().  Serial passes contribute individually;
+	 * parallel passes contribute the complete phase after worker aggregation.
+	 */
+	extVacStats->common.total_blks_read -= vacrel->extVacReportIdx->total_blks_read;
+	extVacStats->common.total_blks_hit -= vacrel->extVacReportIdx->total_blks_hit;
+	extVacStats->common.total_blks_dirtied -= vacrel->extVacReportIdx->total_blks_dirtied;
+	extVacStats->common.total_blks_written -= vacrel->extVacReportIdx->total_blks_written;
+	extVacStats->common.blk_read_time -= vacrel->extVacReportIdx->blk_read_time;
+	extVacStats->common.blk_write_time -= vacrel->extVacReportIdx->blk_write_time;
+	extVacStats->common.wal_records -= vacrel->extVacReportIdx->wal_records;
+	extVacStats->common.wal_fpi -= vacrel->extVacReportIdx->wal_fpi;
+	extVacStats->common.wal_bytes -= vacrel->extVacReportIdx->wal_bytes;
+}
+
+/*
+ * Accumulate an index pass report into the running total that is later
+ * subtracted from the heap report.
+ */
+static void
+accumulate_idxs_vacuum_statistics(LVRelState *vacrel,
+								  PgStat_VacuumRelationCounts * extVacIdxStats)
+{
+	vacrel->extVacReportIdx->total_blks_read += extVacIdxStats->common.total_blks_read;
+	vacrel->extVacReportIdx->total_blks_hit += extVacIdxStats->common.total_blks_hit;
+	vacrel->extVacReportIdx->total_blks_dirtied += extVacIdxStats->common.total_blks_dirtied;
+	vacrel->extVacReportIdx->total_blks_written += extVacIdxStats->common.total_blks_written;
+	vacrel->extVacReportIdx->blk_read_time += extVacIdxStats->common.blk_read_time;
+	vacrel->extVacReportIdx->blk_write_time += extVacIdxStats->common.blk_write_time;
+	vacrel->extVacReportIdx->wal_records += extVacIdxStats->common.wal_records;
+	vacrel->extVacReportIdx->wal_fpi += extVacIdxStats->common.wal_fpi;
+	vacrel->extVacReportIdx->wal_bytes += extVacIdxStats->common.wal_bytes;
+}
+
+/*
+ * Auxiliary heaps have no distribution policy of their own. Follow their
+ * internal ownership dependencies, including TOAST of an AO auxiliary heap,
+ * without opening the owner (which would reverse the usual lock order).
+ * Only the coordinator needs this lookup; local and single-node vacuums count.
+ */
+static bool
+vacuum_count_freeze_on_coordinator(Relation rel)
+{
+	Oid			relid = RelationGetRelid(rel);
+	char		relkind = rel->rd_rel->relkind;
+
+	if (Gp_role != GP_ROLE_DISPATCH || IS_SINGLENODE())
+		return true;
+	if (rel->rd_cdbpolicy)
+		return GpPolicyIsEntry(rel->rd_cdbpolicy);
+
+	while (relkind == RELKIND_TOASTVALUE || relkind == RELKIND_AOSEGMENTS ||
+		   relkind == RELKIND_AOBLOCKDIR || relkind == RELKIND_AOVISIMAP)
+	{
+		Relation	depRel;
+		ScanKeyData keys[2];
+		SysScanDesc scan;
+		HeapTuple	tuple;
+		Oid			owner = InvalidOid;
+
+		depRel = table_open(DependRelationId, AccessShareLock);
+		ScanKeyInit(&keys[0], Anum_pg_depend_classid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(RelationRelationId));
+		ScanKeyInit(&keys[1], Anum_pg_depend_objid,
+					BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relid));
+		scan = systable_beginscan(depRel, DependDependerIndexId, true,
+								 NULL, 2, keys);
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tuple);
+
+			if (dep->deptype == DEPENDENCY_INTERNAL &&
+				dep->refclassid == RelationRelationId &&
+				dep->objsubid == 0 && dep->refobjsubid == 0)
+			{
+				owner = dep->refobjid;
+				break;
+			}
+		}
+		systable_endscan(scan);
+		table_close(depRel, AccessShareLock);
+		if (!OidIsValid(owner))
+			return true;
+		relid = owner;
+		relkind = get_rel_relkind(relid);
+	}
+
+	if (relid != RelationGetRelid(rel))
+	{
+		GpPolicy   *policy = GpPolicyFetch(relid);
+		bool		count = GpPolicyIsEntry(policy);
+
+		pfree(policy);
+		return count;
+	}
+	return true;
+}
+
 /*
  *	lazy_vacuum_rel_heap() -- perform VACUUM for one heap relation
  *
@@ -340,6 +557,7 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	TimestampTz starttime = 0;
 	PgStat_Counter startreadtime = 0,
 				startwritetime = 0;
+	LVExtStatCounters *extVacCounters;
 	WalUsage	startwalusage = pgWalUsage;
 	BufferUsage startbufferusage = pgBufferUsage;
 	ErrorContextCallback errcallback;
@@ -359,6 +577,8 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 		}
 	}
 
+	extVacCounters = extvac_stats_start(rel, verbose);
+
 	pgstat_progress_start_command(PROGRESS_COMMAND_VACUUM,
 								  RelationGetRelid(rel));
 
@@ -375,6 +595,8 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	 * these temp copies.
 	 */
 	vacrel = (LVRelState *) palloc0(sizeof(LVRelState));
+	if (extVacCounters != NULL)
+		vacrel->extVacReportIdx = palloc0(sizeof(PgStat_CommonCounts));
 	vacrel->dbname = get_database_name(MyDatabaseId);
 	vacrel->relnamespace = get_namespace_name(RelationGetNamespace(rel));
 	vacrel->relname = pstrdup(RelationGetRelationName(rel));
@@ -478,6 +700,8 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	 * time to time, to increase the number of dead tuples it can prune away.)
 	 */
 	vacrel->aggressive = vacuum_get_cutoffs(rel, params, &vacrel->cutoffs);
+	/* DISABLE_PAGE_SKIPPING alone must not count as a freeze-age run. */
+	vacrel->freeze_age_vacuum = vacrel->aggressive;
 	vacrel->rel_pages = orig_rel_pages = RelationGetNumberOfBlocks(rel);
 	vacrel->vistest = GlobalVisTestFor(rel);
 	/* Initialize state used to track oldest extant XID/MXID */
@@ -605,6 +829,26 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 						vacrel->NewRelfrozenXid, vacrel->NewRelminMxid,
 						&frozenxid_updated, &minmulti_updated, false, true);
 
+	/* Core work counters are collected even without an extension hook. */
+	{
+		PgStat_VacuumStats stats = {0};
+
+		stats.tuples_deleted = vacrel->tuples_deleted;
+		stats.dead_tuples = vacrel->recently_dead_tuples + vacrel->missed_dead_tuples;
+		stats.dead_pages = vacrel->dead_pages;
+		/* The coordinator's empty copy is not another distributed vacuum. */
+		if (vacrel->freeze_age_vacuum &&
+			vacuum_count_freeze_on_coordinator(rel))
+			stats.freeze_age_vacuum_count = 1;
+		stats.tuples_frozen = vacrel->tuples_frozen;
+		stats.recently_dead_tuples = vacrel->recently_dead_tuples;
+		stats.missed_dead_tuples = vacrel->missed_dead_tuples;
+		stats.pages_scanned = vacrel->scanned_pages;
+		stats.pages_removed = vacrel->removed_pages;
+		stats.missed_dead_pages = vacrel->missed_dead_pages;
+		pgstat_report_vacuum_stats(rel, &stats);
+	}
+
 	/*
 	 * Report results to the cumulative stats system, too.
 	 *
@@ -615,6 +859,19 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	 * soon in cases where the failsafe prevented significant amounts of heap
 	 * vacuuming.
 	 */
+	if (extVacCounters != NULL)
+	{
+		PgStat_VacuumRelationCounts *extVacReport = &extVacCounters->report;
+
+		extvac_stats_end(rel, extVacCounters, &extVacReport->common);
+		accumulate_heap_vacuum_statistics(vacrel, extVacReport);
+		if (verbose)
+			extvac_stats_log(rel, _("heap (excluding indexes)"),
+							  &extVacReport->common);
+
+		pfree(extVacCounters);
+		pfree(vacrel->extVacReportIdx);
+	}
 	pgstat_report_vacuum(RelationGetRelid(rel),
 						 rel->rd_rel->relisshared,
 						 Max(vacrel->new_live_tuples, 0),
@@ -1956,6 +2213,8 @@ retry:
 	vacrel->lpdead_items += lpdead_items;
 	vacrel->live_tuples += live_tuples;
 	vacrel->recently_dead_tuples += recently_dead_tuples;
+	if (recently_dead_tuples > 0)
+		vacrel->dead_pages++;
 }
 
 /*
@@ -2190,6 +2449,8 @@ lazy_scan_noprune(LVRelState *vacrel,
 	 */
 	vacrel->live_tuples += live_tuples;
 	vacrel->recently_dead_tuples += recently_dead_tuples;
+	if (recently_dead_tuples > 0)
+		vacrel->dead_pages++;
 	vacrel->missed_dead_tuples += missed_dead_tuples;
 	if (missed_dead_tuples > 0)
 		vacrel->missed_dead_pages++;
@@ -2378,9 +2639,26 @@ lazy_vacuum_all_indexes(LVRelState *vacrel)
 	}
 	else
 	{
+		LVExtStatCounters *extVacCounters;
+
+		/*
+		 * The parallel phase merges worker buffer/WAL usage into the leader.
+		 * Snapshot the whole phase, including leader-only indexes, and subtract
+		 * it only after that merge so index work is not reported as heap work.
+		 */
+		extVacCounters = extvac_stats_start(vacrel->rel, vacrel->verbose);
+
 		/* Outsource everything to parallel variant */
 		parallel_vacuum_bulkdel_all_indexes(vacrel->pvs, old_live_tuples,
 											vacrel->num_index_scans);
+
+		if (extVacCounters != NULL)
+		{
+			extvac_stats_end(vacrel->rel, extVacCounters,
+							 &extVacCounters->report.common);
+			accumulate_idxs_vacuum_statistics(vacrel, &extVacCounters->report);
+			pfree(extVacCounters);
+		}
 
 		/*
 		 * Do a postcheck to consider applying wraparound failsafe now.  Note
@@ -2708,10 +2986,27 @@ lazy_cleanup_all_indexes(LVRelState *vacrel)
 	}
 	else
 	{
+		LVExtStatCounters *extVacCounters;
+
+		/*
+		 * The parallel phase merges worker buffer/WAL usage into the leader.
+		 * Snapshot the whole phase, including leader-only indexes, and subtract
+		 * it only after that merge so index work is not reported as heap work.
+		 */
+		extVacCounters = extvac_stats_start(vacrel->rel, vacrel->verbose);
+
 		/* Outsource everything to parallel variant */
 		parallel_vacuum_cleanup_all_indexes(vacrel->pvs, reltuples,
 											vacrel->num_index_scans,
 											estimated_count);
+
+		if (extVacCounters != NULL)
+		{
+			extvac_stats_end(vacrel->rel, extVacCounters,
+							 &extVacCounters->report.common);
+			accumulate_idxs_vacuum_statistics(vacrel, &extVacCounters->report);
+			pfree(extVacCounters);
+		}
 	}
 }
 
@@ -2734,7 +3029,21 @@ lazy_vacuum_one_index(Relation indrel, IndexBulkDeleteResult *istat,
 {
 	IndexVacuumInfo ivinfo;
 	LVSavedErrInfo saved_err_info;
+	LVExtStatCounters *extVacCounters;
+	double		prev_tuples_removed = 0;
+	BlockNumber prev_pages_newly_deleted = 0;
 
+	/*
+	 * Snapshot the running bulkdelete totals: an index may be processed
+	 * several times per vacuum, and the report below covers this pass only.
+	 */
+	if (istat != NULL)
+	{
+		prev_tuples_removed = istat->tuples_removed;
+		prev_pages_newly_deleted = istat->pages_newly_deleted;
+	}
+
+	extVacCounters = extvac_stats_start(indrel, vacrel->verbose);
 	ivinfo.index = indrel;
 	ivinfo.heaprel = vacrel->rel;
 	ivinfo.analyze_only = false;
@@ -2758,6 +3067,20 @@ lazy_vacuum_one_index(Relation indrel, IndexBulkDeleteResult *istat,
 
 	/* Do bulk deletion */
 	istat = vac_bulkdel_one_index(&ivinfo, istat, (void *) vacrel->dead_items);
+
+	if (extVacCounters != NULL)
+	{
+		PgStat_VacuumRelationCounts *extVacReport = &extVacCounters->report;
+
+		extvac_stats_end(indrel, extVacCounters, &extVacReport->common);
+		if (vacrel->verbose)
+			extvac_stats_log(indrel, _("index bulk delete"), &extVacReport->common);
+		accumulate_idxs_vacuum_statistics(vacrel, extVacReport);
+		pfree(extVacCounters);
+	}
+
+	vacuum_report_index_stats(indrel, istat, prev_tuples_removed,
+							  prev_pages_newly_deleted, false);
 
 	/* Revert to the previous phase information for error traceback */
 	restore_vacuum_error_info(vacrel, &saved_err_info);
@@ -2783,7 +3106,21 @@ lazy_cleanup_one_index(Relation indrel, IndexBulkDeleteResult *istat,
 {
 	IndexVacuumInfo ivinfo;
 	LVSavedErrInfo saved_err_info;
+	LVExtStatCounters *extVacCounters;
+	double		prev_tuples_removed = 0;
+	BlockNumber prev_pages_newly_deleted = 0;
 
+	/*
+	 * Snapshot the running bulkdelete totals: an index may be processed
+	 * several times per vacuum, and the report below covers this pass only.
+	 */
+	if (istat != NULL)
+	{
+		prev_tuples_removed = istat->tuples_removed;
+		prev_pages_newly_deleted = istat->pages_newly_deleted;
+	}
+
+	extVacCounters = extvac_stats_start(indrel, vacrel->verbose);
 	ivinfo.index = indrel;
 	ivinfo.heaprel = vacrel->rel;
 	ivinfo.analyze_only = false;
@@ -2807,6 +3144,20 @@ lazy_cleanup_one_index(Relation indrel, IndexBulkDeleteResult *istat,
 							 InvalidBlockNumber, InvalidOffsetNumber);
 
 	istat = vac_cleanup_one_index(&ivinfo, istat);
+
+	if (extVacCounters != NULL)
+	{
+		PgStat_VacuumRelationCounts *extVacReport = &extVacCounters->report;
+
+		extvac_stats_end(indrel, extVacCounters, &extVacReport->common);
+		if (vacrel->verbose)
+			extvac_stats_log(indrel, _("index cleanup"), &extVacReport->common);
+		accumulate_idxs_vacuum_statistics(vacrel, extVacReport);
+		pfree(extVacCounters);
+	}
+
+	vacuum_report_index_stats(indrel, istat, prev_tuples_removed,
+							  prev_pages_newly_deleted, true);
 
 	/* Revert to the previous phase information for error traceback */
 	restore_vacuum_error_info(vacrel, &saved_err_info);

@@ -8,6 +8,7 @@ test: checkpoint_dtx_info
 test: autovacuum-analyze
 test: vacuum_skip_locked_onseg
 test: lockmodes
+test: pg_locks_segment
 test: pg_rewind_fail_missing_xlog
 test: prepared_xact_deadlock_pg_rewind
 test: ao_partition_lock
@@ -67,6 +68,9 @@ test: gp_terminate_mpp_backends
 # below case will cause failures on catalog changes,
 # please keep it in a separate test group
 test: gpexpand_catalog_lock
+
+# Check that catalog readers aren't blocked after parallel join planning.
+test: parallel_join_config_lock
 
 test: reindex
 test: reindex_gpfastsequence
@@ -307,6 +311,8 @@ test: restore_memory_accounting_default
 test: runaway_query
 
 test: distributed_transactions
+test: prepare_record_desc
+test: temp_table_bgwriter_flush
 
 # Test for tablespace
 test: concurrent_drop_truncate_tablespace
@@ -335,6 +341,7 @@ test: spilling_hashagg
 test: local_directory_table_mixed
 test: stat_activity_extended
 test: sharedsnapshot
+test: sharedsnapshot_dsm_error
 # test pg_export_snapshot with distributed snapshot functionality
 test: export_distributed_snapshot
 
