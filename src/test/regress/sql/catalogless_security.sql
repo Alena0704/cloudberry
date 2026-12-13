@@ -28,6 +28,7 @@ END $$;
 -- advertise its actual executor capabilities (forward-only) to the planner.
 
 PREPARE cr_prepared AS SELECT count(*) FROM cr_result;
+PREPARE cr_append(int) AS INSERT INTO cr_result VALUES ($1, 'privilege check');
 EXECUTE cr_prepared;
 SET LOCAL ROLE regress_catalogless_user;
 DO $$
@@ -43,6 +44,16 @@ BEGIN
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
   BEGIN
+    INSERT INTO cr_result VALUES (11, 'not owner');
+    RAISE EXCEPTION 'inserting into another role''s result was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    EXECUTE 'EXECUTE cr_append(11)';
+    RAISE EXCEPTION 'prepared append bypassed the owner check';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
     EXECUTE 'DROP TABLE cr_result';
     RAISE EXCEPTION 'dropping another role''s result was allowed';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
@@ -50,6 +61,7 @@ BEGIN
 END $$;
 RESET ROLE;
 DEALLOCATE cr_prepared;
+DEALLOCATE cr_append;
 
 -- Check TEMP privilege even when the session already has a temp namespace.
 DO $$
@@ -166,7 +178,7 @@ DECLARE
   query text;
 BEGIN
   FOREACH query IN ARRAY ARRAY[
-    'INSERT INTO scope_result0 VALUES (2)',
+    'UPDATE scope_result0 SET id = 2',
     'TRUNCATE scope_result0',
     'CREATE INDEX scope_result_idx ON scope_result0(id)'
   ] LOOP

@@ -67,10 +67,11 @@ DEALLOCATE cl_read;
 COMMIT;
 SELECT * FROM cl_result;
 
--- Protect a result while a cursor holds it, including before FETCH.
+-- Protect every batch while a cursor holds a result, including before FETCH.
 BEGIN;
 CREATE TEMP TABLE cl_pinned WITH (catalogless) AS
-SELECT g AS id FROM generate_series(1,6) g DISTRIBUTED BY (id);
+SELECT g AS id FROM generate_series(1,3) g DISTRIBUTED BY (id);
+INSERT INTO cl_pinned VALUES (4), (5), (6);
 DECLARE cl_pin_a CURSOR FOR SELECT sum(id) FROM cl_pinned;
 DECLARE cl_pin_b CURSOR FOR SELECT id FROM cl_pinned ORDER BY id;
 -- The savepoint lets the test recover from active-reader protection.
@@ -110,7 +111,8 @@ SELECT gp_debug_set_create_table_default_numsegments(1);
 CREATE TEMP TABLE cl_partial WITH (catalogless) AS
 SELECT g AS id FROM generate_series(1,10) g DISTRIBUTED BY (id);
 SELECT gp_debug_reset_create_table_default_numsegments();
-SELECT count(*) = 10 AS partial_policy_ok FROM cl_partial;
+INSERT INTO cl_partial VALUES (11);
+SELECT count(*) = 11 AS partial_policy_ok FROM cl_partial;
 CREATE TEMP TABLE cl_drop_heap(id int) DISTRIBUTED BY (id);
 -- Repeated catalogless targets and mixed catalog/catalogless DROP are valid.
 DROP TABLE cl_partial, cl_partial, cl_drop_heap;

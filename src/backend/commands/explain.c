@@ -596,7 +596,21 @@ ExplainOneUtility(Node *utilityStmt, IntoClause *into, ExplainState *es,
 	if (utilityStmt == NULL)
 		return;
 
-	if (IsA(utilityStmt, CreateTableAsStmt))
+	if (IsA(utilityStmt, TempResultInsertStmt))
+	{
+		TempResultInsertStmt *stmt = (TempResultInsertStmt *) utilityStmt;
+		List *rewritten;
+
+		if (es->analyze)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("EXPLAIN ANALYZE is not supported for catalogless writes")));
+		rewritten = QueryRewrite(copyObject(stmt->query));
+		Assert(list_length(rewritten) == 1);
+		ExplainOneQuery(linitial_node(Query, rewritten), CURSOR_OPT_FORCE_POSTGRES,
+						stmt->into, es, queryString, params, queryEnv);
+	}
+	else if (IsA(utilityStmt, CreateTableAsStmt))
 	{
 		/*
 		 * We have to rewrite the contained SELECT and then pass it back to
@@ -608,7 +622,7 @@ ExplainOneUtility(Node *utilityStmt, IntoClause *into, ExplainState *es,
 		if (ctas->into->isTempResult && es->analyze)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("EXPLAIN ANALYZE is not supported for catalogless CREATE TABLE AS")));
+					 errmsg("EXPLAIN ANALYZE is not supported for catalogless writes")));
 
 		/*
 		 * Check if the relation exists or not.  This is done at this stage to
@@ -634,7 +648,8 @@ ExplainOneUtility(Node *utilityStmt, IntoClause *into, ExplainState *es,
 		rewritten = QueryRewrite(castNode(Query, copyObject(ctas->query)));
 		Assert(list_length(rewritten) == 1);
 		ExplainOneQuery(linitial_node(Query, rewritten),
-						CURSOR_OPT_PARALLEL_OK, ctas->into, es,
+						ctas->into->isTempResult ? CURSOR_OPT_FORCE_POSTGRES : CURSOR_OPT_PARALLEL_OK,
+						ctas->into, es,
 						queryString, params, queryEnv);
 	}
 	else if (IsA(utilityStmt, DeclareCursorStmt))

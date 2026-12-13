@@ -4514,6 +4514,16 @@ typedef struct ExplainStmt
  * can be a SELECT or an EXECUTE, but not other DML statements.
  * ----------------------
  */
+/* Analyzed catalogless INSERT; its SELECT feeds the shared CTAS receiver. */
+typedef struct TempResultInsertStmt
+{
+	pg_node_attr(nodetag_number(588))
+
+	NodeTag		type;
+	Query	   *query;
+	IntoClause *into;		/* target identity and distribution receiver metadata */
+} TempResultInsertStmt;
+
 typedef struct CreateTableAsStmt
 {
 	NodeTag		type;

@@ -29,6 +29,7 @@ OBJS = \
 	parse_param.o \
 	parse_relation.o \
 	parse_target.o \
+	parse_tempresult.o \
 	parse_type.o \
 	parse_utilcmd.o \
 	parser.o \

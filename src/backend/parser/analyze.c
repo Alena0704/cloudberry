@@ -51,6 +51,7 @@
 #include "parser/parse_param.h"
 #include "parser/parse_relation.h"
 #include "parser/parse_target.h"
+#include "parser/parse_tempresult.h"
 #include "parser/parse_type.h"
 #include "parser/parsetree.h"
 #include "rewrite/rewriteManip.h"
@@ -724,6 +725,11 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 	ListCell   *lc;
 	bool		isOnConflictUpdate;
 	AclMode		targetPerms;
+	TempResultEntry *tempres;
+
+	if (Gp_role != GP_ROLE_EXECUTE &&
+		(tempres = TempResultResolve(stmt->relation)) != NULL)
+		return transformTempResultInsert(pstate, stmt, tempres);
 
 	/* There can't be any outer WITH to worry about */
 	Assert(pstate->p_ctenamespace == NIL);

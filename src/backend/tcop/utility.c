@@ -227,6 +227,7 @@ ClassifyUtilityCommandAsReadOnly(Node *parsetree)
 		case T_CreateStmt:
 		case T_CreateSubscriptionStmt:
 		case T_CreateTableAsStmt:
+		case T_TempResultInsertStmt:
 		case T_CreateTableSpaceStmt:
 		case T_CreateTransformStmt:
 		case T_CreateTrigStmt:
@@ -1247,6 +1248,16 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 			 * The following statements are supported by Event Triggers only
 			 * in some cases, so we "fast path" them in the other cases.
 			 */
+
+		case T_TempResultInsertStmt:
+			ExecTempResultInsert(pstate, (TempResultInsertStmt *) parsetree,
+								 params, queryEnv, qc);
+			break;
+
+		case T_CreateTableAsStmt:
+			ProcessUtilitySlow(pstate, pstmt, queryString,
+							   context, params, queryEnv, dest, qc);
+			break;
 
 		case T_GrantStmt:
 			{
@@ -2905,6 +2916,9 @@ UtilityContainsQuery(Node *parsetree)
 				return UtilityContainsQuery(qry->utilityStmt);
 			return qry;
 
+		case T_TempResultInsertStmt:
+			return ((TempResultInsertStmt *) parsetree)->query;
+
 		case T_CreateTableAsStmt:
 			qry = castNode(Query, ((CreateTableAsStmt *) parsetree)->query);
 			if (qry->commandType == CMD_UTILITY)
@@ -3699,6 +3713,10 @@ CreateCommandTag(Node *parsetree)
 			tag = CMDTAG_EXPLAIN;
 			break;
 
+		case T_TempResultInsertStmt:
+			tag = CMDTAG_INSERT;
+			break;
+
 		case T_CreateTableAsStmt:
 			switch (((CreateTableAsStmt *) parsetree)->objtype)
 			{
@@ -4438,6 +4456,10 @@ GetCommandLogLevel(Node *parsetree)
 				/* Plain EXPLAIN isn't so interesting */
 				lev = LOGSTMT_ALL;
 			}
+			break;
+
+		case T_TempResultInsertStmt:
+			lev = LOGSTMT_MOD;
 			break;
 
 		case T_CreateTableAsStmt:

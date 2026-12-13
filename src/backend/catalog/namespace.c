@@ -292,7 +292,7 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("\"%s\" is a catalogless temp table", relation->relname),
-				 errdetail("Catalogless temp tables can only be read by queries and dropped with DROP TABLE.")));
+				 errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.")));
 
 	/*
 	 * DDL operations can change the results of a name lookup.  Since all such

@@ -2828,7 +2828,13 @@ _SPI_execute_plan(SPIPlanPtr plan, const SPIExecuteOptions *options,
 				 * Some utility statements return a row count, even though the
 				 * tuples are not returned to the caller.
 				 */
-				if (IsA(stmt->utilityStmt, CreateTableAsStmt))
+				if (IsA(stmt->utilityStmt, TempResultInsertStmt))
+				{
+					Assert(qc.commandTag == CMDTAG_INSERT);
+					_SPI_current->processed = qc.nprocessed;
+					res = SPI_OK_INSERT;
+				}
+				else if (IsA(stmt->utilityStmt, CreateTableAsStmt))
 				{
 					CreateTableAsStmt *ctastmt = (CreateTableAsStmt *) stmt->utilityStmt;
 

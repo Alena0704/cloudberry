@@ -141,6 +141,16 @@ PrepareQuery(ParseState *pstate, PrepareStmt *stmt,
 	 */
 	switch (query->commandType)
 	{
+		case CMD_UTILITY:
+			if (IsA(query->utilityStmt, TempResultInsertStmt))
+			{
+				srctag = T_InsertStmt;
+				break;
+			}
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PSTATEMENT_DEFINITION),
+					 errmsg("utility statements cannot be prepared")));
+			break;
 		case CMD_SELECT:
 			srctag = T_SelectStmt;
 			break;

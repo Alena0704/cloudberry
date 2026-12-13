@@ -330,6 +330,21 @@ create_ctas_nodata(List *tlist, IntoClause *into, QueryDesc *queryDesc)
 }
 
 
+/* Keep the utility identity as INSERT; only reuse CTAS execution internally. */
+void
+ExecTempResultInsert(ParseState *pstate, TempResultInsertStmt *stmt,
+					 ParamListInfo params, QueryEnvironment *queryEnv,
+					 QueryCompletion *qc)
+{
+	CreateTableAsStmt ctas = {0};
+
+	ctas.type = T_CreateTableAsStmt;
+	ctas.query = (Node *) stmt->query;
+	ctas.into = stmt->into;
+	ctas.objtype = OBJECT_TABLE;
+	ExecCreateTableAs(pstate, &ctas, params, queryEnv, qc);
+}
+
 /*
  * ExecCreateTableAs -- execute a CREATE TABLE AS command
  */

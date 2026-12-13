@@ -407,4 +407,4 @@ test: gp_log_mem_dispatch
 test: analyze_portal
 
 # Catalogless temporary results (independent transaction-local fixtures).
-test: catalogless_temp catalogless_security
+test: catalogless_temp catalogless_security catalogless_insert catalogless_subxact catalogless_workfiles

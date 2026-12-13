@@ -22,6 +22,10 @@
 #include "utils/queryenvironment.h"
 
 
+extern void ExecTempResultInsert(ParseState *pstate, TempResultInsertStmt *stmt,
+								 ParamListInfo params, QueryEnvironment *queryEnv,
+								 QueryCompletion *qc);
+
 extern ObjectAddress ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 									   ParamListInfo params, QueryEnvironment *queryEnv,
 									   QueryCompletion *qc);

@@ -1,0 +1,169 @@
+-- Published batches retain file/byte charges without keeping writer handles.
+SET optimizer = off;
+SET gp_enable_catalogless_temp = on;
+CREATE FUNCTION clw_entries() RETURNS SETOF record
+AS '$libdir/gp_workfile_mgr', 'gp_workfile_mgr_cache_entries'
+LANGUAGE C VOLATILE EXECUTE ON ALL SEGMENTS;
+CREATE VIEW clw_usage AS
+SELECT segid, count(*) AS sets, sum(numfiles) AS files, sum(bytes) AS bytes
+FROM clw_entries() AS e(segid int, prefix text, bytes bigint, operation text,
+                        slice int, sessionid int, commandid int, numfiles int)
+WHERE operation = 'CataloglessTemp'
+  AND sessionid = current_setting('gp_session_id')::int
+GROUP BY segid;
+BEGIN;
+CREATE TEMP TABLE clw WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED REPLICATED;
+DO $$ BEGIN
+  FOR i IN 2..40 LOOP INSERT INTO clw VALUES (i); END LOOP;
+END $$;
+SELECT bool_and(sets = 1 AND files = 40 AND bytes > 0) AS one_set_for_all_batches
+FROM clw_usage;
+ one_set_for_all_batches 
+-------------------------
+ t
+(1 row)
+
+SAVEPOINT tail;
+INSERT INTO clw VALUES (41);
+ROLLBACK TO tail;
+RELEASE tail;
+SELECT bool_and(sets = 1 AND files = 40) AS tail_charge_released FROM clw_usage;
+ tail_charge_released 
+----------------------
+ t
+(1 row)
+
+SELECT count(*) = 40 AND sum(id) = 820 AS rows_preserved FROM clw;
+ rows_preserved 
+----------------
+ t
+(1 row)
+
+SAVEPOINT drop_outer;
+SAVEPOINT drop_inner;
+DROP TABLE clw;
+RELEASE drop_inner;
+SELECT bool_and(files = 40) AS nested_drop_still_restorable FROM clw_usage;
+ nested_drop_still_restorable 
+------------------------------
+ t
+(1 row)
+
+ROLLBACK TO drop_outer;
+SELECT count(*) = 40 AS nested_drop_restored FROM clw;
+ nested_drop_restored 
+----------------------
+ t
+(1 row)
+
+DROP TABLE clw;
+RELEASE drop_outer;
+SELECT count(*) = 0 AS top_release_freed_set FROM clw_usage;
+ top_release_freed_set 
+-----------------------
+ t
+(1 row)
+
+COMMIT;
+SET gp_workfile_limit_files_per_query = 3;
+BEGIN;
+CREATE TEMP TABLE clw WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED REPLICATED;
+INSERT INTO clw VALUES (2);
+INSERT INTO clw VALUES (3);
+DO $$ BEGIN
+  BEGIN
+    INSERT INTO clw VALUES (4);
+    RAISE EXCEPTION 'file limit was not enforced';
+  EXCEPTION WHEN insufficient_resources THEN
+    RAISE NOTICE 'retained file count enforced';
+  END;
+END $$;
+NOTICE:  retained file count enforced
+SELECT bool_and(sets = 1 AND files = 3) AS failed_creation_charge_released
+FROM clw_usage;
+ failed_creation_charge_released 
+---------------------------------
+ t
+(1 row)
+
+SELECT count(*) = 3 AND sum(id) = 6 AS file_limit_rows_preserved FROM clw;
+ file_limit_rows_preserved 
+---------------------------
+ t
+(1 row)
+
+ROLLBACK;
+RESET gp_workfile_limit_files_per_query;
+SET gp_workfile_limit_per_query = '32kB';
+BEGIN;
+CREATE TEMP TABLE clw WITH (catalogless) AS
+SELECT repeat('x',10000) AS payload DISTRIBUTED REPLICATED;
+INSERT INTO clw SELECT repeat('x',10000);
+INSERT INTO clw SELECT repeat('x',10000);
+DO $$ BEGIN
+  BEGIN
+    INSERT INTO clw SELECT repeat('x',10000);
+    RAISE EXCEPTION 'byte limit was not enforced';
+  EXCEPTION WHEN insufficient_resources THEN
+    RAISE NOTICE 'retained byte count enforced';
+  END;
+END $$;
+NOTICE:  retained byte count enforced
+SELECT bool_and(files = 3 AND bytes > 30000 AND bytes < 32768)
+AS failed_flush_charge_released FROM clw_usage;
+ failed_flush_charge_released 
+------------------------------
+ t
+(1 row)
+
+SELECT count(*) = 3 AND sum(length(payload)) = 30000 AS byte_limit_rows_preserved FROM clw;
+ byte_limit_rows_preserved 
+---------------------------
+ t
+(1 row)
+
+ROLLBACK;
+RESET gp_workfile_limit_per_query;
+SET temp_file_limit = '32kB';
+BEGIN;
+CREATE TEMP TABLE clw WITH (catalogless) AS
+SELECT repeat('x',10000) AS payload DISTRIBUTED REPLICATED;
+INSERT INTO clw SELECT repeat('x',10000);
+INSERT INTO clw SELECT repeat('x',10000);
+DO $$ BEGIN
+  BEGIN
+    INSERT INTO clw SELECT repeat('x',10000);
+    RAISE EXCEPTION 'temp_file_limit was not enforced';
+  EXCEPTION WHEN configuration_limit_exceeded THEN
+    RAISE NOTICE 'retained temp_file_limit enforced';
+  END;
+END $$;
+NOTICE:  retained temp_file_limit enforced
+SELECT bool_and(files = 3 AND bytes > 30000 AND bytes < 32768)
+AS temp_limit_rows_preserved FROM clw_usage;
+ temp_limit_rows_preserved 
+---------------------------
+ t
+(1 row)
+
+DROP TABLE clw;
+CREATE TEMP TABLE clw WITH (catalogless) AS
+SELECT repeat('x',30000) AS payload DISTRIBUTED REPLICATED;
+SELECT sum(length(payload)) = 30000 AS drop_released_temp_charge FROM clw;
+ drop_released_temp_charge 
+---------------------------
+ t
+(1 row)
+
+ROLLBACK;
+RESET temp_file_limit;
+SELECT count(*) = 0 AS no_retained_charges FROM clw_usage;
+ no_retained_charges 
+---------------------
+ t
+(1 row)
+
+DROP VIEW clw_usage;
+DROP FUNCTION clw_entries();
+RESET optimizer;
+RESET gp_enable_catalogless_temp;
