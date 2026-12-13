@@ -151,6 +151,8 @@ typedef struct IntoClause
 	Node	   *viewQuery pg_node_attr(query_jumble_ignore);
 	bool		skipData;		/* true for WITH NO DATA */
 	Node       *distributedBy;  /* GPDB: columns to distribute the data on. */
+	bool		isTempResult;	/* catalogless transaction-local result */
+	int32		tempResultId;	/* virtual id assigned by QD */
 	bool		ivm;			/* true for WITH IVM */
 	Oid 		matviewOid;		/* matview oid */
 	char		*enrname;		/* ENR name for materialized view delta */
