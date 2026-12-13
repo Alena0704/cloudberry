@@ -27,6 +27,10 @@ typedef void (*post_parse_analyze_hook_type) (ParseState *pstate,
 											  JumbleState *jstate);
 extern PGDLLIMPORT post_parse_analyze_hook_type post_parse_analyze_hook;
 
+/* Return a transformed query, or NULL to use the standard transformation. */
+typedef Query *(*transform_stmt_hook_type) (ParseState *pstate, Node *parseTree);
+extern PGDLLIMPORT transform_stmt_hook_type transform_stmt_hook;
+
 
 extern Query *parse_analyze_fixedparams(RawStmt *parseTree, const char *sourceText,
 										const Oid *paramTypes, int numParams, QueryEnvironment *queryEnv);

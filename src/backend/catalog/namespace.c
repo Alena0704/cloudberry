@@ -54,6 +54,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "parser/parse_func.h"
+#include "parser/parse_relation.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
 #include "storage/sinvaladt.h"
@@ -277,6 +278,13 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 							relation->catalogname, relation->schemaname,
 							relation->relname)));
 	}
+
+	if (relation_lookup_hook &&
+		relation_lookup_hook(NULL, RELATION_LOOKUP_CATALOG, relation, NULL,
+							 false, false, NULL, NULL))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("relation \"%s\" has no catalog entry", relation->relname)));
 
 	/*
 	 * DDL operations can change the results of a name lookup.  Since all such

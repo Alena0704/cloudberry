@@ -85,7 +85,7 @@ static ParseNamespaceItem *scanNameSpaceForRefname(ParseState *pstate,
 												   const char *refname,
 												   int location);
 static ParseNamespaceItem *scanNameSpaceForRelid(ParseState *pstate, Oid relid,
-												 int location);
+											int location, const RangeVar *virtual_relation);
 static void check_lateral_ref_ok(ParseState *pstate, ParseNamespaceItem *nsitem,
 								 int location);
 static int	scanRTEForColumn(ParseState *pstate, RangeTblEntry *rte,
@@ -139,11 +139,20 @@ refnameNamespaceItem(ParseState *pstate,
 					 int *sublevels_up)
 {
 	Oid			relId = InvalidOid;
+	RangeVar   *virtual_relation = NULL;
 
 	if (sublevels_up)
 		*sublevels_up = 0;
 
-	if (schemaname != NULL)
+	if (schemaname != NULL && relation_lookup_hook)
+	{
+		RangeVar *rv = makeRangeVar(pstrdup(schemaname), pstrdup(refname), location);
+
+		if (relation_lookup_hook(pstate, RELATION_LOOKUP_EXISTS, rv, NULL,
+								 false, false, NULL, NULL))
+			virtual_relation = rv;
+	}
+	if (schemaname != NULL && virtual_relation == NULL)
 	{
 		Oid			namespaceId;
 
@@ -167,8 +176,8 @@ refnameNamespaceItem(ParseState *pstate,
 	{
 		ParseNamespaceItem *result;
 
-		if (OidIsValid(relId))
-			result = scanNameSpaceForRelid(pstate, relId, location);
+		if (OidIsValid(relId) || virtual_relation)
+			result = scanNameSpaceForRelid(pstate, relId, location, virtual_relation);
 		else
 			result = scanNameSpaceForRefname(pstate, refname, location);
 
@@ -243,7 +252,8 @@ scanNameSpaceForRefname(ParseState *pstate, const char *refname, int location)
  * acts the way it does.
  */
 static ParseNamespaceItem *
-scanNameSpaceForRelid(ParseState *pstate, Oid relid, int location)
+scanNameSpaceForRelid(ParseState *pstate, Oid relid, int location,
+					 const RangeVar *virtual_relation)
 {
 	ParseNamespaceItem *result = NULL;
 	ListCell   *l;
@@ -261,9 +271,10 @@ scanNameSpaceForRelid(ParseState *pstate, Oid relid, int location)
 			continue;
 
 		/* yes, the test for alias == NULL should be there... */
-		if (rte->rtekind == RTE_RELATION &&
-			rte->relid == relid &&
-			rte->alias == NULL)
+		if (rte->alias == NULL &&
+			((rte->rtekind == RTE_RELATION && OidIsValid(relid) && rte->relid == relid) ||
+			 (virtual_relation && relation_lookup_hook(pstate, RELATION_LOOKUP_MATCH,
+				virtual_relation, NULL, false, false, rte, NULL))))
 		{
 			if (result)
 				ereport(ERROR,
@@ -365,6 +376,7 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 	Oid			relId = InvalidOid;
 	CommonTableExpr *cte = NULL;
 	bool		isenr = false;
+	bool		virtual_relation = false;
 	Index		ctelevelsup = 0;
 	Index		levelsup;
 
@@ -388,7 +400,13 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 	}
 
 	if (!cte && !isenr)
-		relId = RangeVarGetRelid(relation, NoLock, true);
+	{
+		if (relation_lookup_hook)
+			virtual_relation = relation_lookup_hook(pstate, RELATION_LOOKUP_EXISTS,
+				relation, NULL, false, false, NULL, NULL);
+		if (!virtual_relation)
+			relId = RangeVarGetRelid(relation, NoLock, true);
+	}
 
 	/* Now look for RTEs matching either the relation/CTE/ENR or the alias */
 	for (levelsup = 0;
@@ -401,6 +419,9 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 		{
 			RangeTblEntry *rte = (RangeTblEntry *) lfirst(l);
 
+			if (virtual_relation && relation_lookup_hook(pstate, RELATION_LOOKUP_MATCH,
+				relation, NULL, false, false, rte, NULL))
+				return rte;
 			if (rte->rtekind == RTE_RELATION &&
 				OidIsValid(relId) &&
 				rte->relid == relId)
@@ -1498,6 +1519,8 @@ parserOpenTable(ParseState *pstate, const RangeVar *relation,
  * Note: formerly this checked for refname conflicts, but that's wrong.
  * Caller is responsible for checking for conflicts in the appropriate scope.
  */
+relation_lookup_hook_type relation_lookup_hook = NULL;
+
 ParseNamespaceItem *
 addRangeTableEntry(ParseState *pstate,
 				   RangeVar *relation,
@@ -1514,6 +1537,11 @@ addRangeTableEntry(ParseState *pstate,
 	ParseNamespaceItem *nsitem;
 
 	Assert(pstate != NULL);
+
+	if (relation_lookup_hook &&
+		relation_lookup_hook(pstate, RELATION_LOOKUP_FROM, relation, alias,
+							 inh, inFromCl, NULL, &nsitem))
+		return nsitem;
 
 	rte->alias = alias;
 	rte->rtekind = RTE_RELATION;

@@ -94,6 +94,7 @@ typedef struct QueryNodeSearchContext
 
 /* Hook for plugins to get control at end of parse analysis */
 post_parse_analyze_hook_type post_parse_analyze_hook = NULL;
+transform_stmt_hook_type transform_stmt_hook = NULL;
 
 static Query *transformOptionalSelectInto(ParseState *pstate, Node *parseTree);
 static Query *transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt);
@@ -423,6 +424,10 @@ transformStmt(ParseState *pstate, Node *parseTree)
 {
 	Query	   *result;
 
+	if (transform_stmt_hook &&
+		(result = transform_stmt_hook(pstate, parseTree)) != NULL)
+		goto transformed;
+
 	/*
 	 * We apply RAW_EXPRESSION_COVERAGE_TEST testing to basic DML statements;
 	 * we can't just run it on everything because raw_expression_tree_walker()
@@ -526,6 +531,7 @@ transformStmt(ParseState *pstate, Node *parseTree)
 			break;
 	}
 
+transformed:
 	/* Mark as original query until we learn differently */
 	result->querySource = QSRC_ORIGINAL;
 	result->canSetTag = true;

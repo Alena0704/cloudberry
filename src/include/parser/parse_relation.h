@@ -16,6 +16,25 @@
 
 #include "parser/parse_node.h"
 
+/*
+ * A provider can resolve virtual relations without catalog OIDs. FROM builds
+ * a namespace item; EXISTS and MATCH support qualified references and scope
+ * diagnostics without creating an RTE. CATALOG protects operations which need
+ * a real catalog relation. Alias visibility remains the parser's responsibility.
+ */
+typedef enum RelationLookupKind
+{
+	RELATION_LOOKUP_FROM,
+	RELATION_LOOKUP_CATALOG,
+	RELATION_LOOKUP_EXISTS,
+	RELATION_LOOKUP_MATCH
+} RelationLookupKind;
+
+typedef bool (*relation_lookup_hook_type) (ParseState *pstate,
+	RelationLookupKind kind, const RangeVar *relation, Alias *alias,
+	bool inh, bool inFromCl, RangeTblEntry *rte, ParseNamespaceItem **nsitem);
+extern PGDLLIMPORT relation_lookup_hook_type relation_lookup_hook;
+
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
 	"specified number of columns in WITH query \"%s\" must not " \
 	"exceed the number of available columns"
