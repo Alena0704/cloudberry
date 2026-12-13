@@ -2157,6 +2157,7 @@ typedef struct TempResultScanState
 	ScanState	ss;				/* its first field is NodeTag */
 	struct Tuplestorestate *ts_store;
 	bool		ts_opened;
+	int			ts_store_index;
 } TempResultScanState;
 
 /* ----------------

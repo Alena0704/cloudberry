@@ -67,8 +67,7 @@ BEGIN
 END $$;
 RESET ROLE;
 
--- Validate before registration, so the checks also precede the registry's
--- prohibition on creating a result inside a subtransaction.
+-- Validate column metadata before registering a result or creating files.
 DO $$
 BEGIN
   BEGIN

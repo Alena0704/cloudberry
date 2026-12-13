@@ -169,8 +169,7 @@ CREATE TEMP TABLE cl_pinned WITH (catalogless) AS
 SELECT g AS id FROM generate_series(1,6) g DISTRIBUTED BY (id);
 DECLARE cl_pin_a CURSOR FOR SELECT sum(id) FROM cl_pinned;
 DECLARE cl_pin_b CURSOR FOR SELECT id FROM cl_pinned ORDER BY id;
--- Active-reader protection is checked before the subtransaction restriction;
--- the savepoint lets the test recover from the rejected DROP.
+-- The savepoint lets the test recover from active-reader protection.
 SAVEPOINT pinned;
 DROP TABLE cl_pinned;
 ERROR:  cannot DROP TABLE "cl_pinned" because it is being used by active queries in this session
@@ -279,8 +278,6 @@ CREATE TEMP TABLE cl_badoption WITH (catalogless, made_up_option=123) AS SELECT 
 ERROR:  unrecognized parameter "made_up_option" for catalogless temp table
 ROLLBACK TO validation;
 CREATE TEMP TABLE cl_subxact WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
-ERROR:  cannot create a catalogless temp table inside a subtransaction
-DETAIL:  Subtransactions are not supported by catalogless temp tables.
 ROLLBACK TO validation;
 RELEASE validation;
 CREATE TEMP TABLE cl_readonly WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY;

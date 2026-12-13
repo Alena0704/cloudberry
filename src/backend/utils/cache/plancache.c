@@ -56,6 +56,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cdb/cdbtempresult.h"
 
 #include <limits.h>
 
@@ -853,6 +854,22 @@ CheckCachedPlan(CachedPlanSource *plansource)
 		plan->planRoleId != GetUserId())
 		plan->is_valid = false;
 
+	if (plan->is_valid)
+	{
+		ListCell *lc;
+
+		foreach(lc, plan->stmt_list)
+		{
+			PlannedStmt *stmt = lfirst_node(PlannedStmt, lc);
+
+			if (!TempResultDependenciesValid(stmt->tempResultDependencies))
+			{
+				plan->is_valid = false;
+				break;
+			}
+		}
+	}
+
 	/*
 	 * If it appears valid, acquire locks and recheck; this is much the same
 	 * logic as in RevalidateCachedQuery, but for a plan.
@@ -1499,7 +1516,7 @@ CachedPlanAllowsSimpleValidityCheck(CachedPlanSource *plansource,
 		{
 			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc2);
 
-			if (rte->rtekind == RTE_RELATION)
+			if (rte->rtekind == RTE_RELATION || rte->rtekind == RTE_TEMPRESULT)
 				return false;
 		}
 	}

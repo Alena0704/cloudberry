@@ -73,6 +73,7 @@
 #include "utils/resgroup.h"
 #include "utils/rls.h"
 #include "utils/memutils.h"
+#include "utils/plancache.h"
 #include "utils/snapmgr.h"
 #include "utils/tuplestore.h"
 #include "utils/syscache.h"
@@ -101,6 +102,7 @@ typedef struct
 	int			ti_options;		/* table_tuple_insert performance options */
 	BulkInsertState bistate;	/* bulk insert state */
 	TempResultEntry *tempres;	/* catalogless destination, if any */
+	Tuplestorestate *tempstore; /* new immutable batch for this statement */
 } DR_intorel;
 
 typedef struct
@@ -463,7 +465,7 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 
 		/* plan the query */
 		plan = pg_plan_query(query, pstate->p_sourcetext,
-							CURSOR_OPT_PARALLEL_OK, params);
+							into->isTempResult ? CURSOR_OPT_FORCE_POSTGRES : CURSOR_OPT_PARALLEL_OK, params);
 
 		/*GPDB: Save the target information in PlannedStmt */
 		/*
@@ -527,20 +529,33 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 		 * also some special processing if the relation was a replicated table.
 		 * In upstream Postgres, the rowcount is saved before ExecutorFinish().
 		 */
-		if (into->distributedBy &&
-			((DistributedBy *)(into->distributedBy))->ptype == POLICYTYPE_REPLICATED)
-			queryDesc->es_processed /= ((DistributedBy *)(into->distributedBy))->numsegments;
+		if (into->isTempResult && plan->intoPolicy &&
+			GpPolicyIsReplicated(plan->intoPolicy))
+			queryDesc->es_processed /= plan->intoPolicy->numsegments;
+		else if (!into->isTempResult && into->distributedBy &&
+				 ((DistributedBy *) into->distributedBy)->ptype == POLICYTYPE_REPLICATED)
+			queryDesc->es_processed /= ((DistributedBy *) into->distributedBy)->numsegments;
 
 		if (into->isTempResult)
-			TempResultLookupId(into->rel->relname, into->tempResultId)->rowcount =
-				queryDesc->es_processed;
+		{
+			TempResultEntry *entry = TempResultLookup(into->rel->relname);
+
+			Assert(entry && entry->vid == into->tempResultId);
+			/* Publish only after every writer has finished and frozen its file. */
+			TempResultPublish(entry);
+			if (into->tempResultAppend)
+				entry->rowcount += queryDesc->es_processed;
+			else
+				entry->rowcount = queryDesc->es_processed;
+		}
 
 		/* get object address that intorel_startup saved for us */
 		address = ((DR_intorel *) dest)->reladdr;
 
 		/* save the rowcount if we're given a qc to fill */
 		if (qc)
-			SetQueryCompletion(qc, CMDTAG_SELECT, queryDesc->es_processed);
+			SetQueryCompletion(qc, into->tempResultAppend ? CMDTAG_INSERT : CMDTAG_SELECT,
+							   queryDesc->es_processed);
 
 		/* MPP-14001: Running auto_stats */
 		if (Gp_role == GP_ROLE_DISPATCH && !into->isTempResult)
@@ -805,7 +820,7 @@ CreateTableAsRelExists(CreateTableAsStmt *ctas)
 	IntoClause *into = ctas->into;
 
 	if (into->isTempResult)
-		return TempResultLookup(into->rel->relname) != NULL;
+		return !into->tempResultAppend && TempResultLookup(into->rel->relname) != NULL;
 
 	nspid = RangeVarGetCreationNamespace(into->rel);
 
@@ -1046,6 +1061,7 @@ tempresult_initplan(struct QueryDesc *queryDesc)
 	TupleDesc	typeinfo = queryDesc->tupDesc;
 	TupleDesc	storedesc;
 	TempResultEntry *tre;
+	GpPolicy   *policy = queryDesc->plannedstmt->intoPolicy;
 	ListCell   *lc;
 	int			attnum;
 
@@ -1073,30 +1089,37 @@ tempresult_initplan(struct QueryDesc *queryDesc)
 
 	CheckAttributeNamesTypes(storedesc, RELKIND_RELATION, 0);
 
-	tre = TempResultRegister(into->rel->relname, into->tempResultId,
-							 storedesc, queryDesc->plannedstmt->intoPolicy);
+	/* Utility plans skip MPP policy derivation and store all rows locally. */
+	if (Gp_role == GP_ROLE_UTILITY && policy == NULL)
+		policy = makeGpPolicy(POLICYTYPE_ENTRY, 0, -1);
+
+	if (into->tempResultAppend)
+	{
+		tre = TempResultLookupId(into->rel->relname, into->tempResultId);
+		/*
+		 * The source expression need not have the target column's collation.
+		 * Non-strict comparison checks the tuple layout, not attcollation;
+		 * intorel_receive forms the stored tuple with the target descriptor.
+		 */
+		if (!equalTupleDescs(storedesc, tre->tupdesc, false) ||
+			!GpPolicyEqual(policy, tre->policy))
+			elog(ERROR, "catalogless INSERT target metadata changed");
+	}
+	else
+		tre = TempResultRegister(into->rel->relname, into->tempResultId,
+								 storedesc, policy);
+	TempResultBeginWrite(tre);
 
 	/*
 	 * Create the backing tuplestore on the QE writers (and in utility
 	 * mode).  On the QD there is nothing to store: the CTAS plan always
 	 * moves the rows to the segments according to intoPolicy.
 	 *
-	 * The store must live until the end of the transaction, so create it
-	 * in TopMemoryContext.
+	 * The registry owns the current writer and closes it after publication;
+	 * only file names and workfile charges survive until DROP or rollback.
 	 */
 	if (Gp_role != GP_ROLE_DISPATCH)
-	{
-		MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-		ResourceOwner oldowner = CurrentResourceOwner;
-		char *name = TempResultStoreName(into->tempResultId);
-
-		CurrentResourceOwner = TopTransactionResourceOwner;
-		tre->store = tuplestore_begin_heap(true, false, 10);
-		tuplestore_make_shared(tre->store, get_shareinput_fileset(), name);
-		CurrentResourceOwner = oldowner;
-		pfree(name);
-		MemoryContextSwitchTo(oldcxt);
-	}
+		myState->tempstore = TempResultCreateWriter(tre, into->tempResultBatch);
 
 	myState->rel = NULL;
 	myState->tempres = tre;
@@ -1119,9 +1142,11 @@ intorel_receive(TupleTableSlot *slot, DestReceiver *self)
 		slot_getallattrs(slot);
 		tuple = toast_build_flattened_tuple(myState->tempres->tupdesc,
 										   slot->tts_values, slot->tts_isnull);
-		tuplestore_puttuple(myState->tempres->store, tuple);
+		tuplestore_puttuple(myState->tempstore, tuple);
 		heap_freetuple(tuple);
-		myState->tempres->rowcount++;
+		/* QD/utility counts are published from es_processed at completion. */
+		if (Gp_role == GP_ROLE_EXECUTE)
+			myState->tempres->rowcount++;
 		return true;
 	}
 
@@ -1158,11 +1183,14 @@ intorel_shutdown(DestReceiver *self)
 	IntoClause *into = myState->into;
 	Relation	into_rel = myState->rel;
 
-	/* catalogless temp table --- flush, but keep the store open */
+	/* Flush and close the writer; the registry retains its file charge. */
 	if (myState->tempres)
 	{
-		if (myState->tempres->store)
-			tuplestore_freeze(myState->tempres->store);
+		if (myState->tempstore)
+			TempResultFinishWriter(myState->tempres);
+		myState->tempstore = NULL;
+		if (Gp_role == GP_ROLE_EXECUTE)
+			TempResultPublish(myState->tempres);
 		myState->tempres = NULL;
 		return;
 	}

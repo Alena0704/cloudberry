@@ -7299,6 +7299,7 @@ make_tempresultscan(List *qptlist,
 
 	tre = TempResultLookupId(rte->ctename, rte->tempresid);
 	node->tempresid = tre->vid;
+	node->nbatches = tre->nbatches;
 
 	/*
 	 * Carry the column metadata in the plan node, so every executor

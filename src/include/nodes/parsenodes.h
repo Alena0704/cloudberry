@@ -3901,6 +3901,7 @@ typedef struct SecLabelStmt
 
 /* GPDB additions */
 #define CURSOR_OPT_SKIP_FOREIGN_PARTITIONS	0x1000	/* don't expand foreign partitions */
+#define CURSOR_OPT_FORCE_POSTGRES	0x2000	/* internal plan requires PostgreSQL planner */
 
 typedef struct DeclareCursorStmt
 {

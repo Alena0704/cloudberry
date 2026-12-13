@@ -406,6 +406,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 */
 	if (optimizer &&
 		!(TempResultHasEntries() && isQueryUsingTempResult(parse)) &&
+		(cursorOptions & CURSOR_OPT_FORCE_POSTGRES) == 0 &&
 		GP_ROLE_DISPATCH == Gp_role &&
 		IS_QUERY_DISPATCHER() &&
 		(cursorOptions & CURSOR_OPT_SKIP_FOREIGN_PARTITIONS) == 0 &&
@@ -835,6 +836,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	result->rowMarks = glob->finalrowmarks;
 	result->relationOids = glob->relationOids;
 	result->invalItems = glob->invalItems;
+	result->tempResultDependencies = TempResultPlanDependencies(result->rtable);
 	result->paramExecTypes = glob->paramExecTypes;
 	/* utilityStmt should be null, but we might as well copy it */
 	result->utilityStmt = parse->utilityStmt;

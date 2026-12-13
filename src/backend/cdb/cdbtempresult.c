@@ -41,6 +41,8 @@
 #include "executor/nodeShareInputScan.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
+#include "nodes/plannodes.h"
+#include "storage/buffile.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
@@ -67,7 +69,6 @@ static bool tempResultXactCbRegistered = false;
 typedef struct TempResultQueryRef
 {
 	MemoryContextCallback callback;
-	char		name[NAMEDATALEN];
 	int32		vid;
 } TempResultQueryRef;
 
@@ -76,12 +77,30 @@ typedef struct TempResultQueryRef
  * its reader in ExecEnd; whatever is left here (error paths) is closed at
  * end of transaction.  (List cells live in TopMemoryContext.)
  */
+/* First state seen by each subtransaction, kept outside its memory context. */
+typedef struct TempResultUndo
+{
+	SubTransactionId subid;
+	int32		vid;
+	bool		existed;
+	bool		dropped;
+	int			nbatches;
+	int64		rowcount;
+} TempResultUndo;
+
+/* File names are derived from vid and list position; no open writer remains. */
+typedef WorkFileRetention TempResultBatch;
+
 static List *tempResultOpenReaders = NIL;
+static List *tempResultUndo = NIL;
+static void TempResultSubXactCallback(SubXactEvent event,
+				SubTransactionId mySubid, SubTransactionId parentSubid, void *arg);
+static void TempResultRemember(TempResultEntry *entry, bool existed);
+static TempResultEntry *TempResultFindId(int32 vid);
 
 static void TempResultXactCallback(XactEvent event, void *arg);
 static void TempResultEnsureHash(void);
 static void TempResultReleaseEntry(TempResultEntry *entry);
-static void TempResultCheckNotSubxact(const char *action);
 static void TempResultCheckCanDrop(const TempResultEntry *entry);
 static void TempResultReleaseQueryRef(void *arg);
 
@@ -92,34 +111,21 @@ TempResultEnsureHash(void)
 	{
 		HASHCTL		ctl;
 
-		/* key: NUL-terminated table name (default string hash) */
+		/* Virtual ids allow a hidden DROP and a new table with the same name. */
 		MemSet(&ctl, 0, sizeof(ctl));
-		ctl.keysize = NAMEDATALEN;
+		ctl.keysize = sizeof(int32);
 		ctl.entrysize = sizeof(TempResultEntry);
 		ctl.hcxt = TopMemoryContext;
 		tempResultHash = hash_create("catalogless temp result registry",
-									 16, &ctl, HASH_ELEM | HASH_CONTEXT | HASH_STRINGS);
+									 16, &ctl, HASH_ELEM | HASH_CONTEXT | HASH_BLOBS);
 	}
 
 	if (!tempResultXactCbRegistered)
 	{
 		RegisterXactCallback(TempResultXactCallback, NULL);
+		RegisterSubXactCallback(TempResultSubXactCallback, NULL);
 		tempResultXactCbRegistered = true;
 	}
-}
-
-/*
- * The registry is not transactional at the subtransaction level: a
- * ROLLBACK TO SAVEPOINT could not undo a create or drop.  Refuse both.
- */
-static void
-TempResultCheckNotSubxact(const char *action)
-{
-	if (GetCurrentTransactionNestLevel() > 1)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot %s a catalogless temp table inside a subtransaction", action),
-				 errdetail("Subtransactions are not supported by catalogless temp tables.")));
 }
 
 bool
@@ -134,11 +140,25 @@ TempResultHasEntries(void)
 TempResultEntry *
 TempResultLookup(const char *name)
 {
+	HASH_SEQ_STATUS status;
+	TempResultEntry *entry;
+
 	if (!TempResultHasEntries() || name == NULL)
 		return NULL;
+	hash_seq_init(&status, tempResultHash);
+	while ((entry = hash_seq_search(&status)) != NULL)
+		if (!entry->dropped && strcmp(entry->name, name) == 0)
+		{
+			hash_seq_term(&status);
+			return entry;
+		}
+	return NULL;
+}
 
-	return (TempResultEntry *) hash_search(tempResultHash, name,
-										   HASH_FIND, NULL);
+static TempResultEntry *
+TempResultFindId(int32 vid)
+{
+	return tempResultHash ? hash_search(tempResultHash, &vid, HASH_FIND, NULL) : NULL;
 }
 
 void
@@ -157,14 +177,18 @@ TempResultCheckOwner(const TempResultEntry *entry)
 TempResultEntry *
 TempResultLookupId(const char *name, int32 vid)
 {
-	TempResultEntry *entry = TempResultLookup(name);
+	TempResultEntry *entry = TempResultFindId(vid);
 
-	if (entry == NULL || entry->vid != vid)
+	if (entry == NULL || entry->dropped || strcmp(entry->name, name) != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_TABLE),
 				 errmsg("catalogless temp table \"%s\" no longer exists", name),
 				 errdetail("The table was dropped or recreated after the statement was parsed.")));
 	TempResultCheckOwner(entry);
+	if (Gp_role != GP_ROLE_EXECUTE && entry->writing && entry->nbatches == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("catalogless temp table \"%s\" is still being created", name)));
 	return entry;
 }
 
@@ -182,6 +206,10 @@ TempResultResolve(const RangeVar *rv)
 	TempResultEntry *entry;
 
 	if (!TempResultHasEntries())
+		return NULL;
+
+	if (rv->catalogname != NULL &&
+		strcmp(rv->catalogname, get_database_name(MyDatabaseId)) != 0)
 		return NULL;
 
 	if (rv->schemaname != NULL && strcmp(rv->schemaname, "pg_temp") != 0)
@@ -225,6 +253,30 @@ TempResultPrepareInto(IntoClause *into)
 
 	Assert(into->isTempResult);
 
+	if (into->tempResultAppend)
+	{
+		TempResultEntry *entry = TempResultLookupId(name, into->tempResultId);
+
+		if (entry->writing)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_IN_USE),
+					 errmsg("catalogless temp table \"%s\" is already being written", name)));
+		if (InSecurityRestrictedOperation())
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("cannot append to a catalogless temp table within security-restricted operation")));
+		if (entry->nbatches >= TEMPRESULT_MAX_BATCHES)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("too many batches in catalogless temp table \"%s\"", name),
+					 errdetail("At most %d batches are allowed, including the initial CREATE TABLE AS and empty INSERTs.",
+							   TEMPRESULT_MAX_BATCHES),
+					 errhint("Insert multiple rows per statement, or use an ordinary temporary table for many small INSERTs.")));
+		result = copyObject(into);
+		result->tempResultBatch = entry->nbatches;
+		return result;
+	}
+
 	if (object_aclcheck(DatabaseRelationId, MyDatabaseId, GetUserId(), ACL_CREATE_TEMP) != ACLCHECK_OK)
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -255,6 +307,7 @@ TempResultPrepareInto(IntoClause *into)
 
 	result = copyObject(into);
 	result->tempResultId = TempResultAssignId();
+	result->tempResultBatch = 0;
 	return result;
 }
 
@@ -274,7 +327,6 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 
 	Assert(name != NULL);
 
-	TempResultCheckNotSubxact("create");
 	TempResultEnsureHash();
 
 	if (hash_get_num_entries(tempResultHash) >= TEMPRESULT_MAX_ENTRIES)
@@ -315,7 +367,7 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	policy_copy = policy ? GpPolicyCopy(policy) : NULL;
 	MemoryContextSwitchTo(oldcxt);
 
-	entry = (TempResultEntry *) hash_search(tempResultHash, name,
+	entry = (TempResultEntry *) hash_search(tempResultHash, &vid,
 											HASH_ENTER, &found);
 	if (found)
 	{
@@ -327,13 +379,22 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 				 errmsg("relation \"%s\" already exists", name)));
 	}
 
+	strlcpy(entry->name, name, sizeof(entry->name));
 	entry->owner = GetUserId();
 	entry->vid = vid;
 	entry->tupdesc = tupdesc_copy;
 	entry->policy = policy_copy;
 	entry->rowcount = 0;
-	entry->store = NULL;
+	entry->nbatches = 0;
+	entry->batches = NIL;
+	entry->writer = NULL;
+	entry->writer_context = NULL;
+	entry->work_set = NULL;
+	entry->writing = false;
 	entry->active_readers = 0;
+	entry->version = 1;
+	entry->dropped = false;
+	TempResultRemember(entry, false);
 
 	/* cached plans may have resolved this name to something else */
 	if (Gp_role != GP_ROLE_EXECUTE)
@@ -344,7 +405,7 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 
 /*
  * Pin results on the QD for the entire executor lifetime.  A cursor can read
- * on a reader gang and open its store lazily, so tracking open local
+ * on a reader gang and open later batches lazily, so tracking open local
  * tuplestores alone would let DROP remove files that the cursor still needs.
  *
  * The query-context callback also runs if executor startup or execution fails
@@ -368,7 +429,6 @@ TempResultAcquireQueryRefs(List *rtable, MemoryContext querycontext)
 
 		entry = TempResultLookupId(rte->ctename, rte->tempresid);
 		ref = MemoryContextAlloc(querycontext, sizeof(TempResultQueryRef));
-		strlcpy(ref->name, entry->name, sizeof(ref->name));
 		ref->vid = entry->vid;
 		ref->callback.func = TempResultReleaseQueryRef;
 		ref->callback.arg = ref;
@@ -381,9 +441,9 @@ static void
 TempResultReleaseQueryRef(void *arg)
 {
 	TempResultQueryRef *ref = (TempResultQueryRef *) arg;
-	TempResultEntry *entry = TempResultLookup(ref->name);
+	TempResultEntry *entry = TempResultFindId(ref->vid);
 
-	if (entry != NULL && entry->vid == ref->vid)
+	if (entry != NULL)
 	{
 		Assert(entry->active_readers > 0);
 		entry->active_readers--;
@@ -394,12 +454,15 @@ static void
 TempResultCheckCanDrop(const TempResultEntry *entry)
 {
 	TempResultCheckOwner(entry);
+	if (entry->writing)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("catalogless temp table \"%s\" is being written", entry->name)));
 	if (entry->active_readers > 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
 				 errmsg("cannot DROP TABLE \"%s\" because it is being used by active queries in this session",
 						entry->name)));
-	TempResultCheckNotSubxact("drop");
 }
 
 /*
@@ -428,23 +491,55 @@ TempResultResolveDrop(DropStmt *stmt)
 	return ids;
 }
 
+/* Remove an unfinished writer and the retained suffix, on writer QEs only. */
+static void
+TempResultTruncate(TempResultEntry *entry, int nbatches)
+{
+	if (entry->writer)
+	{
+		Tuplestorestate *writer = entry->writer;
+
+		entry->writer = NULL;
+		tuplestore_discard_shared(writer);
+	}
+	if (entry->writer_context)
+	{
+		MemoryContextDelete(entry->writer_context);
+		entry->writer_context = NULL;
+	}
+	while (list_length(entry->batches) > nbatches)
+	{
+		int			seq = list_length(entry->batches) - 1;
+		TempResultBatch *batch = llast(entry->batches);
+		char	   *name = TempResultStoreName(entry->vid, seq);
+
+		BufFileDeleteFileSetForCleanup(&get_shareinput_fileset()->fs,
+										  name, batch->nfiles);
+		pfree(name);
+		WorkFileReleaseRetained(entry->work_set, batch);
+		entry->batches = list_delete_last(entry->batches);
+		pfree(batch);
+	}
+}
+
 /*
  * Drop a single entry's resources (the writer side also removes the files).
  */
 static void
 TempResultReleaseEntry(TempResultEntry *entry)
 {
-	Tuplestorestate *store = entry->store;
 	TupleDesc	tupdesc = entry->tupdesc;
 	GpPolicy   *policy = entry->policy;
 
-	/* forget the pointers first, so a failure below cannot free twice */
-	entry->store = NULL;
+	TempResultTruncate(entry, 0);
+	if (entry->work_set)
+	{
+		workfile_mgr_close_set(entry->work_set);
+		entry->work_set = NULL;
+	}
+	entry->nbatches = 0;
 	entry->tupdesc = NULL;
 	entry->policy = NULL;
-
-	if (store)
-		tuplestore_end(store);
 	if (tupdesc)
 		FreeTupleDesc(tupdesc);
 	if (policy)
@@ -468,8 +563,15 @@ TempResultRemove(const char *name, int32 vid)
 	entry = TempResultLookupId(name, vid);
 	TempResultCheckCanDrop(entry);
 
-	TempResultReleaseEntry(entry);
-	hash_search(tempResultHash, name, HASH_REMOVE, NULL);
+	TempResultRemember(entry, true);
+	entry->dropped = true;
+	entry->version++;
+	/* A top-level DROP cannot be undone and may release its files now. */
+	if (GetCurrentTransactionNestLevel() == 1)
+	{
+		TempResultReleaseEntry(entry);
+		hash_search(tempResultHash, &vid, HASH_REMOVE, NULL);
+	}
 
 	if (Gp_role != GP_ROLE_EXECUTE)
 		ResetPlanCache();
@@ -480,9 +582,9 @@ TempResultRemove(const char *name, int32 vid)
  * readers on the same segment.  Modeled on shareinput_create_bufname_prefix.
  */
 char *
-TempResultStoreName(int32 vid)
+TempResultStoreName(int32 vid, int batch)
 {
-	return psprintf("CTMPRES_%d_%d", gp_session_id, vid);
+	return psprintf("CTMPRES_%d_%d_%d", gp_session_id, vid, batch);
 }
 
 /*
@@ -490,27 +592,36 @@ TempResultStoreName(int32 vid)
  * The caller closes it with TempResultCloseReader when the scan ends.
  */
 struct Tuplestorestate *
-TempResultOpenReader(int32 vid)
+TempResultOpenReader(int32 vid, int batch)
 {
 	Tuplestorestate *store;
 	MemoryContext oldcxt;
 	ResourceOwner oldowner;
+	char *name;
 
 	TempResultEnsureHash();
 
 	/*
-	 * The files are interXact (the writer keeps them across statements),
-	 * so resource owners will not close them on error; track the store and
-	 * keep it out of the per-query context until it is closed.
+	 * Track readers until executor cleanup, including error paths. A cursor
+	 * may first open a file inside a savepoint and outlive its rollback, so
+	 * its VFD belongs to the top transaction, not the current subtransaction.
 	 */
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	oldowner = CurrentResourceOwner;
 	CurrentResourceOwner = TopTransactionResourceOwner;
-	store = tuplestore_open_shared(get_shareinput_fileset(),
-								  TempResultStoreName(vid));
-	CurrentResourceOwner = oldowner;
-	tempResultOpenReaders = lappend(tempResultOpenReaders, store);
-	MemoryContextSwitchTo(oldcxt);
+	name = TempResultStoreName(vid, batch);
+	PG_TRY();
+	{
+		store = tuplestore_open_shared(get_shareinput_fileset(), name);
+		tempResultOpenReaders = lappend(tempResultOpenReaders, store);
+	}
+	PG_FINALLY();
+	{
+		pfree(name);
+		CurrentResourceOwner = oldowner;
+		MemoryContextSwitchTo(oldcxt);
+	}
+	PG_END_TRY();
 
 	return store;
 }
@@ -522,8 +633,12 @@ TempResultOpenReader(int32 vid)
 void
 TempResultCloseReader(struct Tuplestorestate *store)
 {
-	tempResultOpenReaders = list_delete_ptr(tempResultOpenReaders, store);
-	tuplestore_end(store);
+	/* An executor-context callback can run after transaction cleanup. */
+	if (list_member_ptr(tempResultOpenReaders, store))
+	{
+		tempResultOpenReaders = list_delete_ptr(tempResultOpenReaders, store);
+		tuplestore_end(store);
+	}
 }
 
 /*
@@ -557,6 +672,8 @@ TempResultXactCallback(XactEvent event, void *arg)
 	while (tempResultOpenReaders != NIL)
 		TempResultCloseReader((Tuplestorestate *) linitial(tempResultOpenReaders));
 
+	list_free_deep(tempResultUndo);
+	tempResultUndo = NIL;
 	had_entries = TempResultHasEntries();
 	if (had_entries)
 	{
@@ -564,11 +681,230 @@ TempResultXactCallback(XactEvent event, void *arg)
 		while ((entry = (TempResultEntry *) hash_seq_search(&status)) != NULL)
 		{
 			TempResultReleaseEntry(entry);
-			hash_search(tempResultHash, entry->name, HASH_REMOVE, NULL);
+			hash_search(tempResultHash, &entry->vid, HASH_REMOVE, NULL);
 		}
 
 		/* plans referring to the dropped tables must be re-analyzed */
 		if (Gp_role != GP_ROLE_EXECUTE)
 			ResetPlanCache();
 	}
+}
+
+/* Save the first image at this level; a failed write also needs its tail removed. */
+static void
+TempResultRemember(TempResultEntry *entry, bool existed)
+{
+	SubTransactionId subid;
+	TempResultUndo *undo;
+	ListCell *lc;
+	MemoryContext oldcxt;
+
+	if (GetCurrentTransactionNestLevel() == 1)
+		return;
+	subid = GetCurrentSubTransactionId();
+	foreach(lc, tempResultUndo)
+	{
+		undo = lfirst(lc);
+		if (undo->subid == subid && undo->vid == entry->vid)
+			return;
+	}
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	undo = palloc(sizeof(TempResultUndo));
+	undo->subid = subid;
+	undo->vid = entry->vid;
+	undo->existed = existed;
+	undo->dropped = entry->dropped;
+	undo->nbatches = entry->nbatches;
+	undo->rowcount = entry->rowcount;
+	tempResultUndo = lappend(tempResultUndo, undo);
+	MemoryContextSwitchTo(oldcxt);
+}
+
+void
+TempResultBeginWrite(TempResultEntry *entry)
+{
+	TempResultRemember(entry, true);
+	entry->writing = true;
+}
+
+/* Refuse to overwrite a published file if QD and this writer disagree. */
+Tuplestorestate *
+TempResultCreateWriter(TempResultEntry *entry, int batch)
+{
+	MemoryContext oldcxt;
+	ResourceOwner oldowner;
+	char	   *name;
+
+	if (batch != entry->nbatches || batch != list_length(entry->batches) ||
+		entry->writer != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("catalogless temp table batch sequence mismatch"),
+				 errdetail("Table \"%s\" expected batch %d, received %d.",
+						   entry->name, entry->nbatches, batch)));
+
+	entry->writer_context = AllocSetContextCreate(TopMemoryContext,
+												 "Catalogless writer",
+												 ALLOCSET_SMALL_SIZES);
+	oldcxt = MemoryContextSwitchTo(entry->writer_context);
+	oldowner = CurrentResourceOwner;
+	/* Unfinished file creation must be cleaned up at this savepoint's abort. */
+	CurrentResourceOwner = CurTransactionResourceOwner;
+	name = TempResultStoreName(entry->vid, batch);
+	if (entry->work_set == NULL)
+		entry->work_set = workfile_mgr_create_set("CataloglessTemp", name, true);
+	entry->writer = tuplestore_begin_heap(true, false, 10);
+	tuplestore_make_shared_in_set(entry->writer, get_shareinput_fileset(),
+								  name, entry->work_set);
+	pfree(name);
+	CurrentResourceOwner = oldowner;
+	MemoryContextSwitchTo(oldcxt);
+	return entry->writer;
+}
+
+void
+TempResultFinishWriter(TempResultEntry *entry)
+{
+	TempResultBatch *batch;
+	MemoryContext oldcxt;
+
+	Assert(entry->writer);
+	tuplestore_freeze(entry->writer);
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	batch = palloc0(sizeof(TempResultBatch));
+	entry->batches = lappend(entry->batches, batch);
+	MemoryContextSwitchTo(oldcxt);
+	tuplestore_detach_shared(entry->writer, batch);
+	entry->writer = NULL;
+	MemoryContextDelete(entry->writer_context);
+	entry->writer_context = NULL;
+}
+
+void
+TempResultPublish(TempResultEntry *entry)
+{
+	Assert(entry->writing);
+	Assert(entry->writer == NULL);
+	Assert(Gp_role == GP_ROLE_DISPATCH ||
+		   list_length(entry->batches) == entry->nbatches + 1);
+	entry->nbatches++;
+	entry->version++;
+	entry->writing = false;
+}
+
+/* Only a plan that actually reads a changed result needs to be rebuilt. */
+List *
+TempResultPlanDependencies(List *rtable)
+{
+	List *dependencies = NIL;
+	ListCell *lc;
+
+	foreach(lc, rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_TEMPRESULT)
+		{
+			TempResultEntry *entry = TempResultLookupId(rte->ctename, rte->tempresid);
+			TempResultDependency *dep = makeNode(TempResultDependency);
+
+			dep->vid = entry->vid;
+			dep->version = entry->version;
+			dependencies = lappend(dependencies, dep);
+		}
+	}
+	return dependencies;
+}
+
+bool
+TempResultDependenciesValid(List *dependencies)
+{
+	ListCell *lc;
+
+	foreach(lc, dependencies)
+	{
+		TempResultDependency *dep = lfirst_node(TempResultDependency, lc);
+		TempResultEntry *entry = TempResultFindId(dep->vid);
+
+		if (entry == NULL || entry->dropped || entry->version != dep->version)
+			return false;
+	}
+	return true;
+}
+
+/* Writer QEs receive the same distributed subtransaction boundaries as QD. */
+static void
+TempResultSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
+						  SubTransactionId parentSubid, void *arg)
+{
+	ListCell *lc;
+	bool names_changed = false;
+
+	if (event != SUBXACT_EVENT_ABORT_SUB && event != SUBXACT_EVENT_COMMIT_SUB)
+		return;
+
+
+	foreach(lc, tempResultUndo)
+	{
+		TempResultUndo *undo = lfirst(lc);
+		TempResultEntry *entry;
+
+		if (undo->subid != mySubid)
+			continue;
+		if (event == SUBXACT_EVENT_COMMIT_SUB)
+		{
+			ListCell *parentlc;
+			bool parent_saved = false;
+
+			foreach(parentlc, tempResultUndo)
+			{
+				TempResultUndo *parent = lfirst(parentlc);
+
+				if (parent->subid == parentSubid && parent->vid == undo->vid)
+				{
+					parent_saved = true;
+					break;
+				}
+			}
+			if (parentSubid == TopSubTransactionId)
+			{
+				/* No savepoint can restore a DROP committed to the top level. */
+				entry = TempResultFindId(undo->vid);
+				if (entry && entry->dropped)
+				{
+					TempResultReleaseEntry(entry);
+					hash_search(tempResultHash, &undo->vid, HASH_REMOVE, NULL);
+				}
+			}
+			else if (!parent_saved)
+			{
+				undo->subid = parentSubid;
+				continue;
+			}
+		}
+		else if ((entry = TempResultFindId(undo->vid)) != NULL)
+		{
+			if (!undo->existed)
+			{
+				TempResultReleaseEntry(entry);
+				hash_search(tempResultHash, &undo->vid, HASH_REMOVE, NULL);
+				names_changed = true;
+			}
+			else
+			{
+				TempResultTruncate(entry, undo->nbatches);
+				names_changed |= entry->dropped != undo->dropped;
+				entry->dropped = undo->dropped;
+				entry->nbatches = undo->nbatches;
+				entry->rowcount = undo->rowcount;
+				entry->writing = false;
+				/* Never restore an old version: an aborted plan may retain it. */
+				entry->version++;
+			}
+		}
+		tempResultUndo = foreach_delete_current(tempResultUndo, lc);
+		pfree(undo);
+	}
+	if (names_changed && Gp_role != GP_ROLE_EXECUTE)
+		ResetPlanCache();
 }

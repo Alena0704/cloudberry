@@ -73,8 +73,7 @@ CREATE TEMP TABLE cl_pinned WITH (catalogless) AS
 SELECT g AS id FROM generate_series(1,6) g DISTRIBUTED BY (id);
 DECLARE cl_pin_a CURSOR FOR SELECT sum(id) FROM cl_pinned;
 DECLARE cl_pin_b CURSOR FOR SELECT id FROM cl_pinned ORDER BY id;
--- Active-reader protection is checked before the subtransaction restriction;
--- the savepoint lets the test recover from the rejected DROP.
+-- The savepoint lets the test recover from active-reader protection.
 SAVEPOINT pinned;
 DROP TABLE cl_pinned;
 ROLLBACK TO pinned;

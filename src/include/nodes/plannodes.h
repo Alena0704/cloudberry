@@ -131,6 +131,8 @@ typedef struct PlannedStmt
 	List	   *relationOids;	/* OIDs of relations the plan depends on */
 
 	List	   *invalItems;		/* other dependencies, as PlanInvalItems */
+	/* QD cache validation only; deliberately omitted from outfast/readfast. */
+	List	   *tempResultDependencies; /* catalogless (vid, version) dependencies */
 
 	List	   *paramExecTypes; /* type OIDs for PARAM_EXEC Params */
 
@@ -769,12 +771,22 @@ typedef struct DynamicIndexOnlyScan
  *		TempResultScan node
  *
  * Scan of a catalogless temp table created with WITH (catalogless).
- * The data lives in a segment-local shared tuplestore; tsname/tempresid
- * identify the registry entry and the file. Column metadata is carried so
+ * The data lives in segment-local immutable shared tuplestore batches.
+ * tsname/tempresid identify the session-registry entry; nbatches is the
+ * visible immutable prefix.  Column type info is carried in the plan so that
  * every process can reconstruct the scan tuple descriptor without any
  * catalog access.
  * ----------------
  */
+typedef struct TempResultDependency
+{
+	pg_node_attr(nodetag_number(587))
+
+	NodeTag		type;
+	int32		vid;
+	uint64		version;
+} TempResultDependency;
+
 typedef struct TempResultScan
 {
 	/* Extend the existing tag range without renumbering existing node types. */
@@ -783,6 +795,7 @@ typedef struct TempResultScan
 	Scan		scan;
 	char	   *tsname;			/* registry name of the temp result */
 	int			tempresid;		/* per-session virtual id */
+	int			nbatches;		/* immutable batches 0 .. nbatches - 1 */
 	List	   *coltypes;		/* OID list of column type OIDs */
 	List	   *coltypmods;		/* integer list of column typmods */
 	List	   *colcollations;	/* OID list of column collation OIDs */

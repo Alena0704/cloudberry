@@ -21,9 +21,9 @@
  *	  session-level registry for "catalogless" temporary tables
  *	  created via CREATE TEMP TABLE ... WITH (catalogless) AS SELECT.
  *
- *	  Instead of creating catalog rows and a relfilenode, the result of
- *	  the CTAS query is stored in a segment-local Tuplestorestate with a
- *	  deterministic file name ("CTMPRES_<gp_session_id>_<virtual_id>"),
+ *	  Instead of creating catalog rows and a relfilenode, CTAS and INSERT
+ *	  write immutable segment-local tuplestore batches with deterministic
+ *	  file names ("CTMPRES_<gp_session_id>_<vid>_<batch_sequence>"),
  *	  and the table's metadata (tuple descriptor, distribution policy,
  *	  row count) is kept in a per-session in-memory hash table, both on
  *	  the QD and on the QE writers.
@@ -47,30 +47,34 @@
 #include "nodes/parsenodes.h"
 
 struct Tuplestorestate;				/* avoid including tuplestore.h here */
+struct workfile_set;
 
-/* Upper bound on the number of live catalogless temp tables per transaction */
+/* Upper bounds on live results per transaction and immutable batches per result. */
 #define TEMPRESULT_MAX_ENTRIES	1024
+#define TEMPRESULT_MAX_BATCHES	1000000
 
 /*
- * One entry per catalogless temp table, keyed by (unqualified) table name.
+ * One entry per catalogless temp table, keyed by virtual id.
+ * Dropped entries are hidden from name lookup until restored or released.
  * All pointer members live in TopMemoryContext.
  */
 typedef struct TempResultEntry
 {
-	char		name[NAMEDATALEN];	/* hash key: table name */
+	int32		vid;			/* hash key: QD-assigned virtual id */
+	char		name[NAMEDATALEN];
 	Oid			owner;		/* creator; no catalog ACL exists */
-	int32		vid;			/* per-session virtual id (assigned on QD,
-								 * dispatched to QEs in the IntoClause) */
 	TupleDesc	tupdesc;		/* result row descriptor */
 	GpPolicy   *policy;			/* distribution policy */
 	int64		rowcount;		/* QD: global row count; QE: local count */
 
-	/*
-	 * QE-writer side only: the tuplestore this segment wrote, kept open
-	 * until end of transaction so that later readers in the same session
-	 * find the file.
-	 */
-	struct Tuplestorestate *store;
+	int			nbatches;		/* published prefix, starting at batch zero */
+	uint64		version;		/* increases on publication and rollback */
+	bool		dropped;		/* hidden until commit, restorable on abort */
+	List	   *batches;		/* retained file charges, one small record per batch */
+	struct Tuplestorestate *writer; /* only the current, unpublished batch */
+	MemoryContext writer_context; /* also owns partially initialized writers */
+	struct workfile_set *work_set; /* one pinned set for the whole table */
+	bool		writing;		/* reject recursive writes/drop while a receiver runs */
 	uint32		active_readers;	/* QD/utility: executor references, including cursors */
 } TempResultEntry;
 
@@ -90,9 +94,15 @@ extern List *TempResultResolveDrop(DropStmt *stmt);
 extern void TempResultRemove(const char *name, int32 vid);
 extern void TempResultAcquireQueryRefs(List *rtable, MemoryContext querycontext);
 
-/* backing files: written by CTAS (createas.c), read by TempResultScan */
-extern char *TempResultStoreName(int32 vid);
-extern struct Tuplestorestate *TempResultOpenReader(int32 vid);
+/* backing files: written by CTAS/INSERT (createas.c), read by TempResultScan */
+extern void TempResultBeginWrite(TempResultEntry *entry);
+extern void TempResultPublish(TempResultEntry *entry);
+extern struct Tuplestorestate *TempResultCreateWriter(TempResultEntry *entry, int batch);
+extern void TempResultFinishWriter(TempResultEntry *entry);
+extern List *TempResultPlanDependencies(List *rtable);
+extern bool TempResultDependenciesValid(List *dependencies);
+extern char *TempResultStoreName(int32 vid, int batch);
+extern struct Tuplestorestate *TempResultOpenReader(int32 vid, int batch);
 extern void TempResultCloseReader(struct Tuplestorestate *store);
 
 #endif   /* CDBTEMPRESULT_H */

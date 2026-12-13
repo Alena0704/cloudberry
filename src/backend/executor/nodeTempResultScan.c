@@ -18,9 +18,9 @@
 /*-------------------------------------------------------------------------
  *
  * nodeTempResultScan.c
- *	  support routines for scanning a "catalogless" temp table,
- *	  i.e. the segment-local Tuplestorestate written by a previous
- *	  CREATE TEMP TABLE ... WITH (catalogless) AS SELECT.
+ *	  support routines for scanning a "catalogless" temp table.
+ *	  Each CTAS or INSERT writes a segment-local immutable tuplestore;
+ *	  a scan reads the batches that were published when it was planned.
  *
  *	  The tuplestore is opened lazily on the first fetch: at ExecInit time
  *	  the store file may not exist on this process (e.g. QD initializing
@@ -42,10 +42,29 @@
 #include "executor/nodeTempResultScan.h"
 #include "nodes/value.h"
 #include "utils/tuplestore.h"
+#include "utils/memutils.h"
 
 static TupleTableSlot *TempResultNext(TempResultScanState *node);
 static bool TempResultRecheck(TempResultScanState *node, TupleTableSlot *slot);
 static void TempResultScanOpenStore(TempResultScanState *node);
+
+/*
+ * Reader ownership follows the executor, not the subtransaction of a FETCH.
+ * An outer cursor can first open a batch inside a savepoint and outlive it.
+ * The callback also covers errors that skip ExecEndTempResultScan.
+ */
+static void
+TempResultScanCleanup(void *arg)
+{
+	TempResultScanState *node = (TempResultScanState *) arg;
+
+	if (node->ts_store != NULL)
+	{
+		TempResultCloseReader(node->ts_store);
+		node->ts_store = NULL;
+	}
+	node->ts_opened = false;
+}
 
 /*
  * TempResultRecheck -- access method routine to recheck a tuple in EvalPlanQual
@@ -67,7 +86,7 @@ TempResultScanOpenStore(TempResultScanState *node)
 
 	Assert(!node->ts_opened);
 
-	node->ts_store = TempResultOpenReader(plan->tempresid);
+	node->ts_store = TempResultOpenReader(plan->tempresid, node->ts_store_index);
 	node->ts_opened = true;
 }
 
@@ -83,15 +102,22 @@ TempResultNext(TempResultScanState *node)
 	TupleTableSlot *slot;
 	EState	   *estate = node->ss.ps.state;
 	bool		forward = ScanDirectionIsForward(estate->es_direction);
+	TempResultScan *plan = (TempResultScan *) node->ss.ps.plan;
 
-	if (!node->ts_opened)
-		TempResultScanOpenStore(node);
-
+	Assert(forward);
 	slot = node->ss.ss_ScanTupleSlot;
-
-	tuplestore_gettupleslot(node->ts_store, forward, false, slot);
-
-	return slot;
+	while (node->ts_store_index < plan->nbatches)
+	{
+		if (!node->ts_opened)
+			TempResultScanOpenStore(node);
+		if (tuplestore_gettupleslot(node->ts_store, forward, false, slot))
+			return slot;
+		TempResultCloseReader(node->ts_store);
+		node->ts_store = NULL;
+		node->ts_opened = false;
+		node->ts_store_index++;
+	}
+	return ExecClearTuple(slot);
 }
 
 /* ----------------------------------------------------------------
@@ -116,6 +142,7 @@ TempResultScanState *
 ExecInitTempResultScan(TempResultScan *node, EState *estate, int eflags)
 {
 	TempResultScanState *scanstate;
+	MemoryContextCallback *callback;
 	TupleDesc	tupdesc;
 	int			natts;
 	int			attno;
@@ -138,6 +165,11 @@ ExecInitTempResultScan(TempResultScan *node, EState *estate, int eflags)
 	scanstate->ss.ps.ExecProcNode = ExecTempResultScan;
 	scanstate->ts_store = NULL;
 	scanstate->ts_opened = false;
+	scanstate->ts_store_index = 0;
+	callback = MemoryContextAlloc(estate->es_query_cxt, sizeof(MemoryContextCallback));
+	callback->func = TempResultScanCleanup;
+	callback->arg = scanstate;
+	MemoryContextRegisterResetCallback(estate->es_query_cxt, callback);
 
 	ExecAssignExprContext(estate, &scanstate->ss.ps);
 
@@ -204,12 +236,7 @@ ExecEndTempResultScan(TempResultScanState *node)
 	 * a transaction running many scans does not accumulate open files and
 	 * page buffers.  Readers never delete the files; the writer does.
 	 */
-	if (node->ts_store)
-	{
-		TempResultCloseReader(node->ts_store);
-		node->ts_store = NULL;
-	}
-	node->ts_opened = false;
+	TempResultScanCleanup(node);
 }
 
 /* ----------------------------------------------------------------
@@ -222,8 +249,12 @@ ExecReScanTempResultScan(TempResultScanState *node)
 	if (node->ss.ps.ps_ResultTupleSlot)
 		ExecClearTuple(node->ss.ps.ps_ResultTupleSlot);
 
+	ExecClearTuple(node->ss.ss_ScanTupleSlot);
 	if (node->ts_opened)
-		tuplestore_rescan(node->ts_store);
+		TempResultCloseReader(node->ts_store);
+	node->ts_store = NULL;
+	node->ts_opened = false;
+	node->ts_store_index = 0;
 
 	ExecScanReScan(&node->ss);
 }

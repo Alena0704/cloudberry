@@ -2062,6 +2062,30 @@ PathNameDeleteTemporaryFile(const char *path, bool error_on_failure)
 }
 
 /*
+ * An exported file can outlive its writer VFD. Keep its temp_file_limit charge
+ * until its owner unlinks it; the VFD must be closed immediately afterwards.
+ */
+uint64
+FileRetainTemporaryFile(File file)
+{
+	uint64		bytes;
+
+	Assert(FileIsValid(file));
+	if (!(VfdCache[file].fdstate & FD_TEMP_FILE_LIMIT))
+		return 0;
+	bytes = VfdCache[file].fileSize;
+	VfdCache[file].fileSize = 0;
+	return bytes;
+}
+
+void
+FileReleaseRetainedSize(uint64 bytes)
+{
+	Assert(temporary_files_size >= bytes);
+	temporary_files_size -= bytes;
+}
+
+/*
  * close a file when done with it
  */
 void

@@ -152,7 +152,9 @@ typedef struct IntoClause
 	bool		skipData;		/* true for WITH NO DATA */
 	Node       *distributedBy;  /* GPDB: columns to distribute the data on. */
 	bool		isTempResult;	/* catalogless transaction-local result */
-	int32		tempResultId;	/* virtual id assigned by QD */
+	int32		tempResultId;	/* virtual table id assigned by QD */
+	bool		tempResultAppend; /* INSERT into an existing result */
+	int32		tempResultBatch; /* zero-based batch sequence assigned at execution */
 	bool		ivm;			/* true for WITH IVM */
 	Oid 		matviewOid;		/* matview oid */
 	char		*enrname;		/* ENR name for materialized view delta */
