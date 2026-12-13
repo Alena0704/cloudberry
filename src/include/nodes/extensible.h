@@ -77,6 +77,28 @@ extern const ExtensibleNodeMethods *GetExtensibleNodeMethods(const char *extnode
 															 bool missing_ok);
 
 /*
+ * Optional metadata for an analyzed DML statement implemented as an extensible
+ * utility node. Execution remains with ProcessUtility_hook. The original DML
+ * identity is used by PREPARE, command tags, logging and SPI row-count reporting.
+ * getQuery exposes the analyzed source for parameter/dependency traversal.
+ * explain optionally describes the utility, including EXPLAIN EXECUTE.
+ */
+typedef struct ExtensibleUtilityMethods
+{
+	const char *extnodename;
+	CmdType		commandType;
+	struct Query *(*getQuery) (const struct ExtensibleNode *node);
+	void		(*explain) (const struct ExtensibleNode *node, IntoClause *into,
+						   ExplainState *es, const char *queryString,
+						   ParamListInfo params, QueryEnvironment *queryEnv);
+} ExtensibleUtilityMethods;
+
+extern void RegisterExtensibleUtilityMethods(const ExtensibleUtilityMethods *methods);
+extern const ExtensibleUtilityMethods *GetExtensibleUtilityMethods(const char *extnodename);
+extern CmdType ExtensibleUtilityCommandType(const Node *node);
+extern struct Query *ExtensibleUtilityQuery(const Node *node);
+
+/*
  * Flags for custom paths, indicating what capabilities the resulting scan
  * will have.  The flags fields of CustomPath and CustomScan nodes are
  * bitmasks of these flags.

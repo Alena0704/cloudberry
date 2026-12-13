@@ -15,6 +15,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "nodes/extensible.h"
 
 #include <limits.h>
 
@@ -139,7 +140,8 @@ PrepareQuery(ParseState *pstate, PrepareStmt *stmt,
 	/*
 	 * grammar only allows PreparableStmt, so this check should be redundant
 	 */
-	switch (query->commandType)
+	switch (query->commandType == CMD_UTILITY ?
+			ExtensibleUtilityCommandType(query->utilityStmt) : query->commandType)
 	{
 		case CMD_SELECT:
 			srctag = T_SelectStmt;

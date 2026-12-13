@@ -13,6 +13,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "nodes/extensible.h"
 
 #include "access/htup_details.h"
 #include "access/printtup.h"
@@ -2828,7 +2829,19 @@ _SPI_execute_plan(SPIPlanPtr plan, const SPIExecuteOptions *options,
 				 * Some utility statements return a row count, even though the
 				 * tuples are not returned to the caller.
 				 */
-				if (IsA(stmt->utilityStmt, CreateTableAsStmt))
+				if (ExtensibleUtilityCommandType(stmt->utilityStmt) != CMD_UNKNOWN)
+				{
+					_SPI_current->processed = qc.nprocessed;
+					switch (ExtensibleUtilityCommandType(stmt->utilityStmt))
+					{
+						case CMD_INSERT: res = SPI_OK_INSERT; break;
+						case CMD_UPDATE: res = SPI_OK_UPDATE; break;
+						case CMD_DELETE: res = SPI_OK_DELETE; break;
+						case CMD_MERGE: res = SPI_OK_MERGE; break;
+						default: pg_unreachable();
+					}
+				}
+				else if (IsA(stmt->utilityStmt, CreateTableAsStmt))
 				{
 					CreateTableAsStmt *ctastmt = (CreateTableAsStmt *) stmt->utilityStmt;
 

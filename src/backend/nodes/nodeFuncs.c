@@ -13,6 +13,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "nodes/extensible.h"
 
 #include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
@@ -2789,6 +2790,14 @@ query_tree_walker_impl(Query *query,
 		 * Certain utility commands contain general-purpose Querys embedded in
 		 * them --- if this is one, invoke the walker on the sub-Query.
 		 */
+		if (IsA(query->utilityStmt, ExtensibleNode))
+		{
+			Query *source = ExtensibleUtilityQuery(query->utilityStmt);
+
+			if (source && walker((Node *) source, context))
+				return true;
+		}
+
 		if (IsA(query->utilityStmt, CopyStmt))
 		{
 			if (walker(((CopyStmt *) query->utilityStmt)->query, context))

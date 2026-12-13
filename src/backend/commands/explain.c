@@ -596,6 +596,18 @@ ExplainOneUtility(Node *utilityStmt, IntoClause *into, ExplainState *es,
 	if (utilityStmt == NULL)
 		return;
 
+	if (IsA(utilityStmt, ExtensibleNode))
+	{
+		ExtensibleNode *node = (ExtensibleNode *) utilityStmt;
+		const ExtensibleUtilityMethods *methods = GetExtensibleUtilityMethods(node->extnodename);
+
+		if (methods && methods->explain)
+		{
+			methods->explain(node, into, es, queryString, params, queryEnv);
+			return;
+		}
+	}
+
 	if (IsA(utilityStmt, CreateTableAsStmt))
 	{
 		/*

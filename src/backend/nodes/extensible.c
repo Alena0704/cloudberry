@@ -25,6 +25,7 @@
 
 static HTAB *extensible_node_methods = NULL;
 static HTAB *custom_scan_methods = NULL;
+static HTAB *extensible_utility_methods = NULL;
 
 typedef struct
 {
@@ -140,4 +141,43 @@ GetCustomScanMethods(const char *CustomName, bool missing_ok)
 		GetExtensibleNodeEntry(custom_scan_methods,
 							   CustomName,
 							   missing_ok);
+}
+
+void
+RegisterExtensibleUtilityMethods(const ExtensibleUtilityMethods *methods)
+{
+	if (methods->commandType != CMD_INSERT && methods->commandType != CMD_UPDATE &&
+		methods->commandType != CMD_DELETE && methods->commandType != CMD_MERGE)
+		elog(ERROR, "extensible utility must declare a DML command type");
+	RegisterExtensibleNodeEntry(&extensible_utility_methods,
+								"Extensible Utility Methods", methods->extnodename, methods);
+}
+
+const ExtensibleUtilityMethods *
+GetExtensibleUtilityMethods(const char *extnodename)
+{
+	return GetExtensibleNodeEntry(extensible_utility_methods, extnodename, true);
+}
+
+CmdType
+ExtensibleUtilityCommandType(const Node *node)
+{
+	const ExtensibleUtilityMethods *methods;
+
+	if (node == NULL || !IsA(node, ExtensibleNode))
+		return CMD_UNKNOWN;
+	methods = GetExtensibleUtilityMethods(((const ExtensibleNode *) node)->extnodename);
+	return methods ? methods->commandType : CMD_UNKNOWN;
+}
+
+Query *
+ExtensibleUtilityQuery(const Node *node)
+{
+	const ExtensibleUtilityMethods *methods;
+
+	if (node == NULL || !IsA(node, ExtensibleNode))
+		return NULL;
+	methods = GetExtensibleUtilityMethods(((const ExtensibleNode *) node)->extnodename);
+	return methods && methods->getQuery ?
+		methods->getQuery((const ExtensibleNode *) node) : NULL;
 }

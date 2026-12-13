@@ -15,6 +15,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "nodes/extensible.h"
 
 #include "access/htup_details.h"
 #include "access/reloptions.h"
@@ -2884,6 +2885,8 @@ UtilityContainsQuery(Node *parsetree)
 
 	switch (nodeTag(parsetree))
 	{
+		case T_ExtensibleNode:
+			return ExtensibleUtilityQuery(parsetree);
 		case T_DeclareCursorStmt:
 			qry = castNode(Query, ((DeclareCursorStmt *) parsetree)->query);
 			if (qry->commandType == CMD_UTILITY)
@@ -3079,6 +3082,16 @@ CreateCommandTag(Node *parsetree)
 
 	switch (nodeTag(parsetree))
 	{
+		case T_ExtensibleNode:
+			switch (ExtensibleUtilityCommandType(parsetree))
+			{
+				case CMD_INSERT: return CMDTAG_INSERT;
+				case CMD_UPDATE: return CMDTAG_UPDATE;
+				case CMD_DELETE: return CMDTAG_DELETE;
+				case CMD_MERGE: return CMDTAG_MERGE;
+				default: return CMDTAG_UNKNOWN;
+			}
+
 			/* recurse if we're given a RawStmt */
 		case T_RawStmt:
 			tag = CreateCommandTag(((RawStmt *) parsetree)->stmt);
@@ -4128,6 +4141,10 @@ GetCommandLogLevel(Node *parsetree)
 
 	switch (nodeTag(parsetree))
 	{
+		case T_ExtensibleNode:
+			return ExtensibleUtilityCommandType(parsetree) == CMD_UNKNOWN ?
+				LOGSTMT_ALL : LOGSTMT_MOD;
+
 			/* recurse if we're given a RawStmt */
 		case T_RawStmt:
 			lev = GetCommandLogLevel(((RawStmt *) parsetree)->stmt);
