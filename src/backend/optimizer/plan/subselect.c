@@ -2967,6 +2967,10 @@ finalize_plan(PlannerInfo *root, Plan *plan,
 			context.paramids = bms_add_members(context.paramids, scan_params);
 			break;
 
+		case T_TempResultScan:
+			context.paramids = bms_add_members(context.paramids, scan_params);
+			break;
+
 		case T_CteScan:
 			{
 				/*

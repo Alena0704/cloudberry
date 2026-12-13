@@ -766,6 +766,30 @@ typedef struct DynamicIndexOnlyScan
 } DynamicIndexOnlyScan;
 
 /* ----------------
+ *		TempResultScan node
+ *
+ * Scan of a catalogless temp table created with WITH (catalogless).
+ * The data lives in a segment-local shared tuplestore; tsname/tempresid
+ * identify the registry entry and the file. Column metadata is carried so
+ * every process can reconstruct the scan tuple descriptor without any
+ * catalog access.
+ * ----------------
+ */
+typedef struct TempResultScan
+{
+	/* Extend the existing tag range without renumbering existing node types. */
+	pg_node_attr(nodetag_number(585))
+
+	Scan		scan;
+	char	   *tsname;			/* registry name of the temp result */
+	int			tempresid;		/* per-session virtual id */
+	List	   *coltypes;		/* OID list of column type OIDs */
+	List	   *coltypmods;		/* integer list of column typmods */
+	List	   *colcollations;	/* OID list of column collation OIDs */
+	List	   *colnames;		/* list of String */
+} TempResultScan;
+
+/* ----------------
  *		bitmap index scan node
  *
  * BitmapIndexScan delivers a bitmap of potential tuple locations;

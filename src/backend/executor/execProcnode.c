@@ -119,6 +119,7 @@
 #include "executor/nodeTidscan.h"
 #include "executor/nodeTupleSplit.h"
 #include "executor/nodeUnique.h"
+#include "executor/nodeTempResultScan.h"
 #include "executor/nodeValuesscan.h"
 #include "executor/nodeWindowAgg.h"
 #include "executor/nodeWorktablescan.h"
@@ -369,6 +370,11 @@ ExecInitNode(Plan *node, EState *estate, int eflags)
 		case T_ValuesScan:
 			result = (PlanState *) ExecInitValuesScan((ValuesScan *) node,
 													  estate, eflags);
+			break;
+
+		case T_TempResultScan:
+			result = (PlanState *) ExecInitTempResultScan((TempResultScan *) node,
+														 estate, eflags);
 			break;
 
 		case T_CteScan:
@@ -942,6 +948,10 @@ ExecEndNode(PlanState *node)
 
 		case T_ValuesScanState:
 			ExecEndValuesScan((ValuesScanState *) node);
+			break;
+
+		case T_TempResultScanState:
+			ExecEndTempResultScan((TempResultScanState *) node);
 			break;
 
 		case T_CteScanState:

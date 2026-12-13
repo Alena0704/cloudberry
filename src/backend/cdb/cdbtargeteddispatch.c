@@ -477,6 +477,15 @@ DirectDispatchUpdateContentIdsFromPlan(PlannerInfo *root, Plan *plan)
 		case T_TidRangeScan:
 			DisableTargetedDispatch(&dispatchInfo);
 			break;
+		case T_TempResultScan:
+			/*
+			 * A catalogless temp table is partitioned data, unlike
+			 * a VALUES list, so it must not be ignored here.  Its policy
+			 * is not in the catalog, so we cannot compute the target
+			 * segments from the quals: scan everywhere.
+			 */
+			DisableTargetedDispatch(&dispatchInfo);
+			break;
 		case T_ValuesScan:
 			/* no change to dispatchInfo */
 			break;

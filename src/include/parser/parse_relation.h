@@ -14,6 +14,8 @@
 #ifndef PARSE_RELATION_H
 #define PARSE_RELATION_H
 
+struct TempResultEntry;         /* avoid including cdb/cdbtempresult.h */
+
 #include "parser/parse_node.h"
 
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
@@ -96,6 +98,9 @@ extern ParseNamespaceItem *addRangeTableEntryForJoin(ParseState *pstate,
 													 Alias *alias,
 													 bool inFromCl);
 extern LockingClause *getLockedRefname(ParseState *pstate, const char *refname);
+extern ParseNamespaceItem *addRangeTableEntryForTempResult(ParseState *pstate,
+						struct TempResultEntry *tre, RangeVar *rv,
+						Alias *alias, bool inFromCl);
 extern ParseNamespaceItem *addRangeTableEntryForCTE(ParseState *pstate,
 													CommonTableExpr *cte,
 													Index levelsup,
@@ -129,6 +134,7 @@ extern const NameData *attnumAttName(Relation rd, int attid);
 extern Oid	attnumTypeId(Relation rd, int attid);
 extern Oid	attnumCollationId(Relation rd, int attid);
 extern bool isQueryUsingTempRelation(Query *query);
+extern bool isQueryUsingTempResult(Query *query);
 
 extern bool isSimplyUpdatableRelation(Oid relid, bool noerror);
 extern bool isAliasPartitionedTable(Query *query, const char *alias);

@@ -23,6 +23,7 @@
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "catalog/heap.h"
+#include "cdb/cdbtempresult.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_proc_callback.h"
 #include "catalog/pg_type.h"
@@ -108,6 +109,7 @@ static int	specialAttNum(const char *attname);
 static bool rte_visible_if_lateral(ParseState *pstate, RangeTblEntry *rte);
 static bool rte_visible_if_qualified(ParseState *pstate, RangeTblEntry *rte);
 static bool isQueryUsingTempRelation_walker(Node *node, void *context);
+static bool isQueryUsingTempResult_walker(Node *node, void *context);
 
 
 /*
@@ -364,6 +366,7 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 	const char *refname = relation->relname;
 	Oid			relId = InvalidOid;
 	CommonTableExpr *cte = NULL;
+	TempResultEntry *tempres = NULL;
 	bool		isenr = false;
 	Index		ctelevelsup = 0;
 	Index		levelsup;
@@ -388,7 +391,18 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 	}
 
 	if (!cte && !isenr)
-		relId = RangeVarGetRelid(relation, NoLock, true);
+	{
+		/*
+		 * This lookup only improves a missing-RTE diagnostic.  Catalogless
+		 * results have no relation OID, and RangeVarGetRelid would replace
+		 * the scope/alias error with the catalog-operation prohibition.
+		 * Resolve them as in addRangeTableEntry, preserving CTE precedence.
+		 */
+		if (Gp_role != GP_ROLE_EXECUTE)
+			tempres = TempResultResolve(relation);
+		if (tempres == NULL)
+			relId = RangeVarGetRelid(relation, NoLock, true);
+	}
 
 	/* Now look for RTEs matching either the relation/CTE/ENR or the alias */
 	for (levelsup = 0;
@@ -404,6 +418,10 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 			if (rte->rtekind == RTE_RELATION &&
 				OidIsValid(relId) &&
 				rte->relid == relId)
+				return rte;
+			if (rte->rtekind == RTE_TEMPRESULT &&
+				tempres != NULL &&
+				rte->tempresid == tempres->vid)
 				return rte;
 			if (rte->rtekind == RTE_CTE &&
 				cte != NULL &&
@@ -1519,6 +1537,21 @@ addRangeTableEntry(ParseState *pstate,
 	rte->rtekind = RTE_RELATION;
 
 	/*
+	 * catalogless temp tables.  A name that resolves to an entry of the
+	 * session temp-result registry (as if it lived in pg_temp, see
+	 * TempResultResolve) becomes an RTE_TEMPRESULT.  QEs never resolve
+	 * names this way: only the QD knows the whole registry.
+	 */
+	if (Gp_role != GP_ROLE_EXECUTE)
+	{
+		TempResultEntry *tre = TempResultResolve(relation);
+
+		if (tre)
+			return addRangeTableEntryForTempResult(pstate, tre, relation,
+												   alias, inFromCl);
+	}
+
+	/*
 	 * Identify the type of lock we'll need on this relation.  It's not the
 	 * query's target table (that case is handled elsewhere), so we need
 	 * either RowShareLock if it's locked by FOR UPDATE/SHARE, or plain
@@ -2511,9 +2544,75 @@ addRangeTableEntryForJoin(ParseState *pstate,
 }
 
 /*
- * Add an entry for a CTE reference to the pstate's range table (p_rtable).
- * Then, construct and return a ParseNamespaceItem for the new RTE.
- *
+ * Build an RTE for a catalogless temp table (session registry entry) and
+ * return a ParseNamespaceItem for the new RTE.
+ * Uses ctename and coltypes/coltypmods/colcollations for the result metadata.
+ */
+ParseNamespaceItem *
+addRangeTableEntryForTempResult(ParseState *pstate,
+								TempResultEntry *tre,
+								RangeVar *rv,
+								Alias *alias,
+								bool inFromCl)
+{
+	RangeTblEntry *rte = makeNode(RangeTblEntry);
+	char	   *refname = alias ? alias->aliasname : rv->relname;
+	Alias	   *eref;
+	int			numaliases;
+	int			attno;
+	TupleDesc	tupdesc = tre->tupdesc;
+
+	rte->rtekind = RTE_TEMPRESULT;
+	rte->ctename = pstrdup(rv->relname);
+	rte->tempresid = tre->vid;
+	rte->ctelevelsup = 0;
+	rte->self_reference = false;
+
+	rte->coltypes = NIL;
+	rte->coltypmods = NIL;
+	rte->colcollations = NIL;
+	for (attno = 0; attno < tupdesc->natts; attno++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, attno);
+
+		rte->coltypes = lappend_oid(rte->coltypes, att->atttypid);
+		rte->coltypmods = lappend_int(rte->coltypmods, att->atttypmod);
+		rte->colcollations = lappend_oid(rte->colcollations,
+											att->attcollation);
+	}
+
+	rte->alias = alias;
+	if (alias)
+		eref = copyObject(alias);
+	else
+		eref = makeAlias(refname, NIL);
+	numaliases = list_length(eref->colnames);
+	for (attno = 0; attno < tupdesc->natts; attno++)
+	{
+		if (attno >= numaliases)
+			eref->colnames = lappend(eref->colnames,
+									 makeString(pstrdup(NameStr(TupleDescAttr(tupdesc, attno)->attname))));
+	}
+	if (tupdesc->natts < numaliases)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_COLUMN_REFERENCE),
+				 errmsg("table \"%s\" has %d columns available but %d columns specified",
+						refname, tupdesc->natts, numaliases)));
+	rte->eref = eref;
+
+	TempResultCheckOwner(tre);
+
+	/* Access is checked against the registry owner, not a catalog ACL. */
+	rte->lateral = false;
+	rte->inh = false;
+	rte->inFromCl = inFromCl;
+
+	pstate->p_rtable = lappend(pstate->p_rtable, rte);
+	return buildNSItemFromLists(rte, list_length(pstate->p_rtable),
+								rte->coltypes, rte->coltypmods, rte->colcollations);
+}
+
+/*
  * This is much like addRangeTableEntry() except that it makes a CTE RTE.
  */
 ParseNamespaceItem *
@@ -3235,6 +3334,7 @@ expandRTE(RangeTblEntry *rte, int rtindex, int sublevels_up,
 			break;
 		case RTE_TABLEFUNC:
 		case RTE_VALUES:
+		case RTE_TEMPRESULT:
 		case RTE_CTE:
 		case RTE_NAMEDTUPLESTORE:
 			{
@@ -3636,6 +3736,7 @@ get_rte_attribute_is_dropped(RangeTblEntry *rte, AttrNumber attnum)
 		case RTE_SUBQUERY:
 		case RTE_TABLEFUNC:
 		case RTE_VALUES:
+		case RTE_TEMPRESULT:
 		case RTE_CTE:
 
 			/*
@@ -4236,4 +4337,43 @@ getRTEPermissionInfo(List *rteperminfos, RangeTblEntry *rte)
 //			 rte->perminfoindex, perminfo->relid, rte->relid);
 
 	return perminfo;
+}
+
+/*
+ * isQueryUsingTempResult
+ *		does the query (at any level) reference a catalogless temp
+ *		table?  Such queries cannot be stored in the catalog (views, rules,
+ *		materialized views) and are not handled by ORCA.
+ */
+bool
+isQueryUsingTempResult(Query *query)
+{
+	return isQueryUsingTempResult_walker((Node *) query, NULL);
+}
+
+static bool
+isQueryUsingTempResult_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Query))
+	{
+		Query	   *query = (Query *) node;
+		ListCell   *lc;
+
+		foreach(lc, query->rtable)
+		{
+			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+
+			if (rte->rtekind == RTE_TEMPRESULT)
+				return true;
+		}
+		/* also descends into subquery RTEs, CTEs and sublinks */
+		return query_tree_walker(query, isQueryUsingTempResult_walker,
+								 context, 0);
+	}
+
+	return expression_tree_walker(node, isQueryUsingTempResult_walker,
+								  context);
 }

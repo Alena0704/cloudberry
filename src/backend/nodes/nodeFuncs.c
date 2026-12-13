@@ -2893,6 +2893,7 @@ range_table_entry_walker_impl(RangeTblEntry *rte,
 			if (WALK(rte->values_lists))
 				return true;
 			break;
+		case RTE_TEMPRESULT:
 		case RTE_CTE:
 		case RTE_NAMEDTUPLESTORE:
 		case RTE_RESULT:
@@ -4012,6 +4013,7 @@ range_table_entry_mutator(RangeTblEntry *rte, Node *(*mutator)(Node *, void *), 
 		case RTE_VALUES:
 			MUTATE(newrte->values_lists, rte->values_lists, List *);
 			break;
+		case RTE_TEMPRESULT:
 		case RTE_CTE:
 		case RTE_NAMEDTUPLESTORE:
 		case RTE_RESULT:

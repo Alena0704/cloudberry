@@ -18,6 +18,8 @@
 
 #include "postgres.h"
 
+#include "cdb/cdbtempresult.h"
+
 #include <limits.h>
 #include <math.h>
 
@@ -403,6 +405,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * PARALLEL RETRIEVE CURSOR is not supported by ORCA yet.
 	 */
 	if (optimizer &&
+		!(TempResultHasEntries() && isQueryUsingTempResult(parse)) &&
 		GP_ROLE_DISPATCH == Gp_role &&
 		IS_QUERY_DISPATCHER() &&
 		(cursorOptions & CURSOR_OPT_SKIP_FOREIGN_PARTITIONS) == 0 &&

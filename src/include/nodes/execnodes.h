@@ -2141,6 +2141,25 @@ typedef struct FunctionScanState
 extern void function_scan_create_bufname_prefix(char *p, int size, int initplan_id);
 
 /* ----------------
+ *	 TempResultScanState information
+ *
+ *		scan of a catalogless temp table (see TempResultScan).
+ *		The underlying Tuplestorestate is opened lazily on first fetch,
+ *		because during ExecInit the store may not exist on this process
+ *		(e.g. on the QD for a slice that only runs on segments).
+ * ----------------
+ */
+typedef struct TempResultScanState
+{
+	/* Paired with TempResultScan; preserve all pre-existing NodeTag numbers. */
+	pg_node_attr(nodetag_number(586))
+
+	ScanState	ss;				/* its first field is NodeTag */
+	struct Tuplestorestate *ts_store;
+	bool		ts_opened;
+} TempResultScanState;
+
+/* ----------------
  * TableFunctionState information
  *
  *   Table Function nodes are used to scan the results of a table function
@@ -2705,8 +2724,8 @@ typedef struct PresortedKeyData
  */
 struct shareinput_local_state;
 struct shareinput_Xslice_reference;
-struct NTupleStore;
-struct NTupleStoreAccessor;
+struct Tuplestorestate;
+struct TuplestoreAccessor;
 
 typedef struct ShareInputScanState
 {

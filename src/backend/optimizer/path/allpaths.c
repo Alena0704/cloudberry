@@ -17,6 +17,8 @@
 
 #include "postgres.h"
 
+#include "cdb/cdbtempresult.h"
+
 #include <limits.h>
 #include <math.h>
 
@@ -151,6 +153,10 @@ static void set_function_pathlist(PlannerInfo *root, RelOptInfo *rel,
                                   RangeTblEntry *rte);
 static void set_tablefunction_pathlist(PlannerInfo *root, RelOptInfo *rel,
 						   RangeTblEntry *rte);
+static void set_tempresult_size_estimates(PlannerInfo *root, RelOptInfo *rel,
+						RangeTblEntry *rte);
+static void set_tempresult_pathlist(PlannerInfo *root, RelOptInfo *rel,
+						RangeTblEntry *rte);
 static void set_values_pathlist(PlannerInfo *root, RelOptInfo *rel,
 								RangeTblEntry *rte);
 static void set_tablefunc_pathlist(PlannerInfo *root, RelOptInfo *rel,
@@ -468,6 +474,9 @@ set_rel_size(PlannerInfo *root, RelOptInfo *rel,
 			case RTE_VALUES:
 				set_values_size_estimates(root, rel);
 				break;
+			case RTE_TEMPRESULT:
+				set_tempresult_size_estimates(root, rel, rte);
+				break;
 			case RTE_CTE:
 
 				/*
@@ -758,6 +767,10 @@ set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 				/* Values list */
 				set_values_pathlist(root, rel, rte);
 				break;
+			case RTE_TEMPRESULT:
+				/* catalogless temp result */
+				set_tempresult_pathlist(root, rel, rte);
+				break;
 			case RTE_CTE:
 				/* CTE reference --- fully handled during set_rel_size */
 				break;
@@ -993,6 +1006,10 @@ set_rel_consider_parallel(PlannerInfo *root, RelOptInfo *rel,
 			if (!is_parallel_safe(root, (Node *) rte->values_lists))
 				return;
 			break;
+
+		case RTE_TEMPRESULT:
+			/* Session metadata is unavailable to parallel workers. */
+			return;
 
 		case RTE_CTE:
 
@@ -3367,6 +3384,40 @@ set_tablefunc_pathlist(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
 	add_path(rel, create_tablefuncscan_path(root, rel,
 											required_outer),
 			 root);
+}
+
+/*
+ * set_tempresult_size_estimates
+ *		size estimates for a catalogless temp result rel; uses the
+ *		exact row count recorded at CTAS time.
+ */
+static void
+set_tempresult_size_estimates(PlannerInfo *root, RelOptInfo *rel,
+							  RangeTblEntry *rte)
+{
+	TempResultEntry *tre = TempResultLookupId(rte->ctename, rte->tempresid);
+
+	rel->tuples = (double) tre->rowcount;
+	if (rel->tuples < 1.0)
+		rel->tuples = 1.0;
+
+	set_baserel_size_estimates(root, rel);
+}
+
+/*
+ * set_tempresult_pathlist
+ *		build the (single) access path for a catalogless temp result.
+ */
+static void
+set_tempresult_pathlist(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
+{
+	Relids		required_outer;
+
+	required_outer = rel->lateral_relids;
+
+	add_path(rel, create_tempresultscan_path(root, rel, rte, required_outer), root);
+
+	set_cheapest(rel);
 }
 
 /*

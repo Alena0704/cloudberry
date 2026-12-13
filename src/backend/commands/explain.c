@@ -605,6 +605,11 @@ ExplainOneUtility(Node *utilityStmt, IntoClause *into, ExplainState *es,
 		CreateTableAsStmt *ctas = (CreateTableAsStmt *) utilityStmt;
 		List	   *rewritten;
 
+		if (ctas->into->isTempResult && es->analyze)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("EXPLAIN ANALYZE is not supported for catalogless CREATE TABLE AS")));
+
 		/*
 		 * Check if the relation exists or not.  This is done at this stage to
 		 * avoid query planning or execution.
@@ -1504,6 +1509,7 @@ ExplainPreScanNode(PlanState *planstate, Bitmapset **rels_used)
 		case T_FunctionScan:
 		case T_TableFuncScan:
 		case T_ValuesScan:
+		case T_TempResultScan:
 		case T_CteScan:
 		case T_NamedTuplestoreScan:
 		case T_WorkTableScan:
@@ -1748,6 +1754,9 @@ ExplainNode(PlanState *planstate, List *ancestors,
 			break;
 		case T_ValuesScan:
 			pname = sname = "Values Scan";
+			break;
+		case T_TempResultScan:
+			pname = sname = "Temp Result Scan";
 			break;
 		case T_CteScan:
 			pname = sname = "CTE Scan";
@@ -2068,6 +2077,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 		case T_TableFunctionScan:
 		case T_TableFuncScan:
 		case T_ValuesScan:
+		case T_TempResultScan:
 		case T_CteScan:
 		case T_WorkTableScan:
 			ExplainScanTarget((Scan *) plan, es);
@@ -4948,6 +4958,11 @@ ExplainTargetRel(Plan *plan, Index rti, ExplainState *es)
 			break;
 		case T_ValuesScan:
 			Assert(rte->rtekind == RTE_VALUES);
+			break;
+		case T_TempResultScan:
+			Assert(rte->rtekind == RTE_TEMPRESULT);
+			objectname = rte->ctename;
+			objecttag = "Temp Result Name";
 			break;
 		case T_CteScan:
 			/* Assert it's on a non-self-reference CTE */

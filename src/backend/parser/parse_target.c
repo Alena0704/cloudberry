@@ -378,6 +378,7 @@ markTargetListOrigin(ParseState *pstate, TargetEntry *tle,
 		case RTE_JOIN:
 		case RTE_FUNCTION:
 		case RTE_VALUES:
+		case RTE_TEMPRESULT:
 		case RTE_TABLEFUNC:
 		case RTE_NAMEDTUPLESTORE:
 		case RTE_RESULT:
@@ -1582,6 +1583,7 @@ expandRecordVariable(ParseState *pstate, Var *var, int levelsup)
 	{
 		case RTE_RELATION:
 		case RTE_VALUES:
+		case RTE_TEMPRESULT:
 		case RTE_NAMEDTUPLESTORE:
 		case RTE_RESULT:
 

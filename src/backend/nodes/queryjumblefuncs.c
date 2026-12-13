@@ -411,6 +411,10 @@ _jumbleRangeTblEntry(JumbleState *jstate, Node *node)
 		case RTE_VALUES:
 			JUMBLE_NODE(values_lists);
 			break;
+		case RTE_TEMPRESULT:
+			JUMBLE_STRING(ctename);
+			JUMBLE_NODE(coltypes);
+			break;
 		case RTE_CTE:
 
 			/*

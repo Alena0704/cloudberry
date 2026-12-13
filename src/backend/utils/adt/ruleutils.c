@@ -7969,6 +7969,7 @@ get_name_for_var_field(Var *var, int fieldno,
 		case RTE_RELATION:
 		case RTE_VALUES:
 		case RTE_NAMEDTUPLESTORE:
+		case RTE_TEMPRESULT:
 		case RTE_RESULT:
 
 			/*
@@ -11944,6 +11945,10 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
 				appendStringInfoChar(buf, ')');
 				break;
 			case RTE_CTE:
+				appendStringInfoString(buf, quote_identifier(rte->ctename));
+				break;
+			case RTE_TEMPRESULT:
+				/* catalogless temp table */
 				appendStringInfoString(buf, quote_identifier(rte->ctename));
 				break;
 			default:

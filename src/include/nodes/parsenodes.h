@@ -1147,6 +1147,10 @@ typedef enum RTEKind
 	,
 	RTE_VOID,                   /* CDB: deleted RTE */
 	RTE_TABLEFUNCTION,          /* CDB: Functions over multiset input */
+	RTE_TEMPRESULT,             /* catalogless temp table (session
+								 * registry backed, see cdbtempresult.h).
+								 * Uses ctename and coltypes/coltypmods/
+								 * colcollations for result metadata. */
 } RTEKind;
 
 typedef struct RangeTblEntry
@@ -1325,6 +1329,13 @@ typedef struct RangeTblEntry
 	 */
 	char	   *enrname;		/* name of ephemeral named relation */
 	Cardinality enrtuples;		/* estimated or actual from caller */
+
+	/*
+	 * Fields valid for a catalogless temp result RTE (else zero).  Such an
+	 * RTE also uses ctename, coltypes, coltypmods and colcollations for its
+	 * name and column metadata, sharing expandRTE's CTE handling.
+	 */
+	int32		tempresid;		/* virtual id, see cdbtempresult.h */
 
 	/* GPDB: Valid for base-relations, true if GP_DIST_RANDOM
 	 * pseudo-function was specified as modifier in FROM-clause

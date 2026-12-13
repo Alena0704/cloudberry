@@ -123,6 +123,8 @@ extern void cost_functionscan(Path *path, PlannerInfo *root,
 							  RelOptInfo *baserel, ParamPathInfo *param_info);
 extern void cost_tablefunction(TableFunctionScanPath *path, PlannerInfo *root,
 							   RelOptInfo *baserel, ParamPathInfo *param_info);
+extern void cost_tempresultscan(Path *path, PlannerInfo *root,
+					RelOptInfo *baserel, ParamPathInfo *param_info);
 extern void cost_valuesscan(Path *path, PlannerInfo *root,
 							RelOptInfo *baserel, ParamPathInfo *param_info);
 extern void cost_tablefuncscan(Path *path, PlannerInfo *root,

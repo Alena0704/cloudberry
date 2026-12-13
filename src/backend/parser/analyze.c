@@ -3887,6 +3887,11 @@ transformLockingClause(ParseState *pstate, Query *qry, LockingClause *lc,
 						perminfo->requiredPerms |= ACL_SELECT_FOR_UPDATE;
 					}
 					break;
+				case RTE_TEMPRESULT:
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("SELECT FOR UPDATE/SHARE cannot be applied to a catalogless temp table")));
+					break;
 				case RTE_SUBQUERY:
 					applyLockingClause(qry, i, lc->strength, lc->waitPolicy,
 									   pushedDown);
@@ -4028,6 +4033,11 @@ transformLockingClause(ParseState *pstate, Query *qry, LockingClause *lc,
 									 errmsg("%s cannot be applied to VALUES",
 											LCS_asString(lc->strength)),
 									 parser_errposition(pstate, thisrel->location)));
+							break;
+						case RTE_TEMPRESULT:
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("SELECT FOR UPDATE/SHARE cannot be applied to a catalogless temp table")));
 							break;
 						case RTE_CTE:
 							ereport(ERROR,

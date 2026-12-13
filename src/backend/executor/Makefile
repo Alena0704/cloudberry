@@ -83,7 +83,7 @@ OBJS = \
 	tstoreReceiver.o
 
 OBJS += nodeMotion.o \
-       nodeShareInputScan.o \
+       nodeShareInputScan.o nodeTempResultScan.o \
        nodeTableFunction.o \
        nodeSequence.o \
        nodeAssertOp.o \

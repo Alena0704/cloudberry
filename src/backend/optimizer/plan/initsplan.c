@@ -2924,6 +2924,7 @@ rel_need_to_separate_outer_query_restrictinfos(PlannerInfo *root, RelOptInfo *re
 {
 	switch (rel->rtekind)
 	{
+		case RTE_TEMPRESULT:
 		case RTE_RELATION:
 			return GpPolicyIsPartitioned(rel->cdbpolicy) ||
 				GpPolicyIsReplicated(rel->cdbpolicy);

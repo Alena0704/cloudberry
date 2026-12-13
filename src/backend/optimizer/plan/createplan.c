@@ -18,6 +18,8 @@
  */
 #include "postgres.h"
 
+#include "cdb/cdbtempresult.h"
+
 #include <math.h>
 
 #include "access/relation.h"
@@ -184,6 +186,8 @@ static TableFunctionScan *create_tablefunction_plan(PlannerInfo *root,
 						  TableFunctionScanPath *best_path,
 						  List *tlist,
 						  List *scan_clauses);
+static TempResultScan *create_tempresultscan_plan(PlannerInfo *root,
+						Path *best_path, List *tlist, List *scan_clauses);
 static ValuesScan *create_valuesscan_plan(PlannerInfo *root, Path *best_path,
 										  List *tlist, List *scan_clauses);
 static TableFuncScan *create_tablefuncscan_plan(PlannerInfo *root, Path *best_path,
@@ -255,6 +259,8 @@ static FunctionScan *make_functionscan(List *qptlist, List *qpqual,
 									   Index scanrelid, List *functions, bool funcordinality);
 static TableFunctionScan *make_tablefunction(List *qptlist, List *qpqual,
 				   Plan *subplan, Index scanrelid, RangeTblFunction *function);
+static TempResultScan *make_tempresultscan(List *qptlist, List *qpqual,
+				 Index scanrelid, RangeTblEntry *rte);
 static ValuesScan *make_valuesscan(List *qptlist, List *qpqual,
 								   Index scanrelid, List *values_lists);
 static TableFuncScan *make_tablefuncscan(List *qptlist, List *qpqual,
@@ -469,6 +475,7 @@ create_plan_recurse(PlannerInfo *root, Path *best_path, int flags)
 		case T_TableFunctionScan:
 		case T_TableFuncScan:
 		case T_ValuesScan:
+		case T_TempResultScan:
 		case T_CteScan:
 		case T_WorkTableScan:
 		case T_NamedTuplestoreScan:
@@ -829,6 +836,13 @@ create_scan_plan(PlannerInfo *root, Path *best_path, int flags)
 												   best_path,
 												   tlist,
 												   scan_clauses);
+			break;
+
+		case T_TempResultScan:
+			plan = (Plan *) create_tempresultscan_plan(root,
+													   best_path,
+													   tlist,
+													   scan_clauses);
 			break;
 
 		case T_CteScan:
@@ -4927,6 +4941,42 @@ create_valuesscan_plan(PlannerInfo *root, Path *best_path,
 }
 
 /*
+ * create_tempresultscan_plan
+ *	 returns a TempResultScan plan for the base relation scanned by
+ *	 'best_path' with restriction clauses 'scan_clauses' and targetlist
+ *	 'tlist'.
+ */
+static TempResultScan *
+create_tempresultscan_plan(PlannerInfo *root, Path *best_path,
+						   List *tlist, List *scan_clauses)
+{
+	TempResultScan *scan_plan;
+	Index		scan_relid = best_path->parent->relid;
+	RangeTblEntry *rte;
+
+	Assert(scan_relid > 0);
+	rte = planner_rt_fetch(scan_relid, root);
+	Assert(rte->rtekind == RTE_TEMPRESULT);
+
+	/* Sort clauses into best execution order */
+	scan_clauses = order_qual_clauses(root, scan_clauses);
+
+	/* Reduce RestrictInfo list to bare expressions; ignore pseudoconstants */
+	scan_clauses = extract_actual_clauses(scan_clauses, false);
+
+	/* Replace any outer-relation variables with nestloop params */
+	if (best_path->param_info)
+		scan_clauses = (List *)
+			replace_nestloop_params(root, (Node *) scan_clauses);
+
+	scan_plan = make_tempresultscan(tlist, scan_clauses, scan_relid, rte);
+
+	copy_generic_path_info(&scan_plan->scan.plan, best_path);
+
+	return scan_plan;
+}
+
+/*
  * create_ctescan_plan
  *	 Returns a ctescan plan for the base relation scanned by 'best_path'
  *	 with restriction clauses 'scan_clauses' and targetlist 'tlist'.
@@ -7224,6 +7274,41 @@ make_valuesscan(List *qptlist,
 	plan->righttree = NULL;
 	node->scan.scanrelid = scanrelid;
 	node->values_lists = values_lists;
+
+	return node;
+}
+
+static TempResultScan *
+make_tempresultscan(List *qptlist,
+					List *qpqual,
+					Index scanrelid,
+					RangeTblEntry *rte)
+{
+	TempResultScan *node = makeNode(TempResultScan);
+	Plan	   *plan = &node->scan.plan;
+	TempResultEntry *tre;
+
+	/* cost should be inserted by caller */
+	plan->targetlist = qptlist;
+	plan->qual = qpqual;
+	plan->lefttree = NULL;
+	plan->righttree = NULL;
+	node->scan.scanrelid = scanrelid;
+
+	node->tsname = pstrdup(rte->ctename);
+
+	tre = TempResultLookupId(rte->ctename, rte->tempresid);
+	node->tempresid = tre->vid;
+
+	/*
+	 * Carry the column metadata in the plan node, so every executor
+	 * process can rebuild the scan tuple descriptor without catalog or
+	 * registry access.
+	 */
+	node->coltypes = list_copy(rte->coltypes);
+	node->coltypmods = list_copy(rte->coltypmods);
+	node->colcollations = list_copy(rte->colcollations);
+	node->colnames = copyObject(rte->eref->colnames);
 
 	return node;
 }

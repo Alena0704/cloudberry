@@ -60,6 +60,7 @@
 #include "executor/nodeTidscan.h"
 #include "executor/nodeTupleSplit.h"
 #include "executor/nodeUnique.h"
+#include "executor/nodeTempResultScan.h"
 #include "executor/nodeValuesscan.h"
 #include "executor/nodeWindowAgg.h"
 #include "executor/nodeWorktablescan.h"
@@ -279,6 +280,10 @@ ExecReScan(PlanState *node)
 
 		case T_ValuesScanState:
 			ExecReScanValuesScan((ValuesScanState *) node);
+			break;
+
+		case T_TempResultScanState:
+			ExecReScanTempResultScan((TempResultScanState *) node);
 			break;
 
 		case T_CteScanState:
@@ -825,6 +830,7 @@ ExecSquelchNode(PlanState *node, bool force)
 		case T_BitmapIndexScanState:
 		case T_TableFuncScanState:
 		case T_ValuesScanState:
+		case T_TempResultScanState:
 		case T_TidScanState:
 		case T_TidRangeScanState:
 		case T_TableFunctionState:

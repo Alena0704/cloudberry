@@ -2207,6 +2207,7 @@ build_physical_tlist(PlannerInfo *root, RelOptInfo *rel)
 		case RTE_TABLEFUNCTION:
 		case RTE_FUNCTION:
 		case RTE_TABLEFUNC:
+		case RTE_TEMPRESULT:
 		case RTE_VALUES:
 		case RTE_CTE:
 		case RTE_NAMEDTUPLESTORE:
