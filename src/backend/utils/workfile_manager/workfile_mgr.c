@@ -114,6 +114,11 @@ struct workfile_set
 	/* Size in bytes of the files in this workfile set */
 	int64		total_bytes;
 
+	/* Exported files whose VFDs are closed, included in the totals above. */
+	uint32		retained_files;
+	uint64		retained_bytes;
+	uint64		retained_temp_bytes;
+
 	/* Prefix of files in the workfile set */
 	char		prefix[WORKFILE_PREFIX_LEN];
 
@@ -189,6 +194,8 @@ static void remove_workfile_set_if_possible(workfile_set* work_set);
 static workfile_set *workfile_mgr_create_set_internal(const char *operator_name, const char *prefix);
 static void pin_workset(workfile_set *work_set);
 static void unpin_workset(workfile_set *work_set);
+static void release_retained_files(workfile_set *work_set, uint32 nfiles,
+								   uint64 bytes, uint64 temp_bytes);
 
 static bool proc_exit_hook_registered = false;
 
@@ -310,6 +317,19 @@ AtEOXact_WorkFile(void)
 		 * in transaction. So we should unpin it for aborting.
 		 */
 		unpin_workset(work_set);
+
+		/*
+		 * Owners must delete exported files and release their charges before
+		 * this callback. A pinned shared fileset, such as ShareInputScan's,
+		 * has no transaction-end cleanup of its own. Do not silently drop
+		 * these charges if an owner failed to clean up: report the invariant
+		 * violation and leave the set charged until explicit/process cleanup.
+		 */
+		if (work_set->retained_files != 0)
+			ereport(WARNING,
+					(errmsg("workfile set \"%s\" still has %u retained files at transaction end",
+							work_set->prefix, work_set->retained_files),
+					 errdetail("The file owner did not release its exported files; their resource charges are retained.")));
 
 		/*Remove the workfile_sets that don't contain any workfiles */
 		remove_workfile_set_if_possible(work_set);
@@ -464,6 +484,74 @@ UpdateWorkFileSize(File file, uint64 newsize)
 	/* also update the local entry */
 	localEntry->size = newsize;
 
+	LWLockRelease(WorkFileManagerLock);
+}
+
+/*
+ * Detach an exported file from its VFD without releasing its disk/file-count
+ * charge. The caller owns deletion and must release that charge afterwards.
+ * Only pinned sets can outlive their last open VFD this way.
+ */
+void
+WorkFileRetain(File file, WorkFileRetention *retained)
+{
+	WorkFileLocalEntry *entry;
+	workfile_set *work_set;
+	uint64		bytes;
+	uint64		temp_bytes;
+
+	Assert(file >= 0 && file < localCtl.sizeLocalEntries);
+	entry = &localCtl.entries[file];
+	work_set = entry->work_set;
+	Assert(work_set && work_set->active && work_set->pinned);
+	bytes = entry->size;
+	temp_bytes = FileRetainTemporaryFile(file);
+
+	LWLockAcquire(WorkFileManagerLock, LW_EXCLUSIVE);
+	work_set->retained_files++;
+	work_set->retained_bytes += bytes;
+	work_set->retained_temp_bytes += temp_bytes;
+	retained->nfiles++;
+	retained->bytes += bytes;
+	retained->temp_bytes += temp_bytes;
+	/* The totals remain unchanged; FileClose must not subtract them. */
+	entry->work_set = NULL;
+	entry->size = 0;
+	LWLockRelease(WorkFileManagerLock);
+}
+
+/* WorkFileManagerLock must be held. Also used for transaction/process cleanup. */
+static void
+release_retained_files(workfile_set *work_set, uint32 nfiles, uint64 bytes,
+					   uint64 temp_bytes)
+{
+	WorkFileUsagePerQuery *perquery = work_set->perquery;
+
+	Assert(work_set->active && perquery->active);
+	Assert(work_set->retained_files >= nfiles);
+	Assert(work_set->retained_bytes >= bytes);
+	Assert(work_set->retained_temp_bytes >= temp_bytes);
+	Assert(work_set->num_files >= nfiles && work_set->total_bytes >= bytes);
+	Assert(perquery->num_files >= nfiles && perquery->total_bytes >= bytes);
+	Assert(workfile_shared->total_bytes >= bytes);
+	work_set->retained_files -= nfiles;
+	work_set->retained_bytes -= bytes;
+	work_set->retained_temp_bytes -= temp_bytes;
+	FileReleaseRetainedSize(temp_bytes);
+	work_set->num_files -= nfiles;
+	work_set->total_bytes -= bytes;
+	perquery->num_files -= nfiles;
+	perquery->total_bytes -= bytes;
+	workfile_shared->total_bytes -= bytes;
+}
+
+void
+WorkFileReleaseRetained(workfile_set *work_set, const WorkFileRetention *retained)
+{
+	LWLockAcquire(WorkFileManagerLock, LW_EXCLUSIVE);
+	release_retained_files(work_set, retained->nfiles, retained->bytes,
+						   retained->temp_bytes);
+	remove_workfile_set_if_possible(work_set);
 	LWLockRelease(WorkFileManagerLock);
 }
 
@@ -676,6 +764,9 @@ workfile_mgr_create_set_internal(const char *operator_name, const char *prefix)
 	work_set->perquery = perquery;
 	work_set->num_files = 0;
 	work_set->total_bytes = 0;
+	work_set->retained_files = 0;
+	work_set->retained_bytes = 0;
+	work_set->retained_temp_bytes = 0;
 	work_set->active = true;
 	work_set->pinned = false;
 
@@ -746,6 +837,8 @@ workfile_mgr_close_set(workfile_set *work_set)
 	if (!work_set->active)
 		ereport(PANIC, (errmsg("workfile_set is not active")));
 
+	release_retained_files(work_set, work_set->retained_files,
+						   work_set->retained_bytes, work_set->retained_temp_bytes);
 	unpin_workset(work_set);
 
 	/* Delete files which in current workfile set */

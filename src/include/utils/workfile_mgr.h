@@ -65,6 +65,17 @@ extern void AtEOXact_WorkFile(void);
 extern void RegisterFileWithSet(File file, struct workfile_set *work_set);
 extern void UpdateWorkFileSize(File file, uint64 newsize);
 extern void WorkFileDeleted(File file, bool hold_lock);
+/* Keep exported files charged after closing their VFDs, until actual deletion. */
+typedef struct WorkFileRetention
+{
+	uint64		bytes;
+	uint64		temp_bytes;
+	uint32		nfiles;
+} WorkFileRetention;
+
+extern void WorkFileRetain(File file, WorkFileRetention *retained);
+extern void WorkFileReleaseRetained(workfile_set *work_set,
+								  const WorkFileRetention *retained);
 
 extern workfile_set *workfile_mgr_create_set(const char *operator_name, const char *prefix, bool hold_pin);
 extern void workfile_mgr_close_set(workfile_set *work_set);

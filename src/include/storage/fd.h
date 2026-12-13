@@ -113,6 +113,9 @@ extern File PathNameOpenFilePerm(const char *fileName, int fileFlags, mode_t fil
 
 extern File OpenTemporaryFile(bool interXact, const char *filePrefix);
 extern void FileClose(File file);
+/* Retain a temporary file's charge across close; release only after unlink. */
+extern uint64 FileRetainTemporaryFile(File file);
+extern void FileReleaseRetainedSize(uint64 bytes);
 extern int	FilePrefetch(File file, off_t offset, off_t amount, uint32 wait_event_info);
 extern int	FileRead(File file, void *buffer, size_t amount, off_t offset, uint32 wait_event_info);
 extern int	FileWrite(File file, const void *buffer, size_t amount, off_t offset, uint32 wait_event_info);

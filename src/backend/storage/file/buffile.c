@@ -554,6 +554,26 @@ BufFileDeleteFileSet(FileSet *fileset, const char *name, bool missing_ok)
 }
 
 /*
+ * Best-effort deletion for abort/release callbacks. The known file count also
+ * lets cleanup proceed past an already missing component. Unlike missing_ok
+ * in BufFileDeleteFileSet, this suppresses unlink errors as well: fd.c logs
+ * failures, but they must not interrupt transaction cleanup. Do not check for
+ * interrupts here, since this can run while handling an earlier error.
+ */
+void
+BufFileDeleteFileSetForCleanup(FileSet *fileset, const char *name, uint32 nfiles)
+{
+	char		segment_name[MAXPGPATH];
+	uint32		segment;
+
+	for (segment = 0; segment < nfiles; segment++)
+	{
+		FileSetSegmentName(segment_name, name, segment);
+		(void) FileSetDelete(fileset, segment_name, false);
+	}
+}
+
+/*
  * BufFileExportFileSet --- flush and make read-only, in preparation for sharing.
  */
 void
@@ -598,6 +618,42 @@ BufFileClose(BufFile *file)
 #endif
 
 	pfree(file);
+}
+
+/*
+ * Close an exported read-only FileSet writer, retaining its workfile charge.
+ * The caller deletes the named files and releases the returned charge later.
+ * Accumulate into caller-owned counters before closing, for error cleanup.
+ */
+void
+BufFileCloseRetained(BufFile *file, WorkFileRetention *retained)
+{
+	int			i;
+
+	Assert(file->fileset && file->readOnly && file->work_set);
+	Assert(!file->dirty);
+	for (i = 0; i < file->numFiles; i++)
+		WorkFileRetain(file->files[i], retained);
+	BufFileClose(file);
+}
+
+/* Discard an unpublished FileSet writer without retrying a failed flush. */
+void
+BufFileDiscard(BufFile *file)
+{
+	FileSet    *fileset = file->fileset;
+	const char *name = file->name;
+	uint32		nfiles = (uint32) file->numFiles + 1;
+
+	Assert(file->fileset && file->state == BFS_RANDOM_ACCESS);
+	file->dirty = false;
+	BufFileClose(file);
+	/*
+	 * file->name is separately allocated and is not freed by BufFileClose.
+	 * Include a possible last component created before extendBufFile failed
+	 * to enlarge its VFD array. The resource owner closes that VFD on abort.
+	 */
+	BufFileDeleteFileSetForCleanup(fileset, name, nfiles);
 }
 
 /*

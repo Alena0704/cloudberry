@@ -154,6 +154,7 @@ struct Tuplestorestate
 	SharedFileSet *fileset;
 	char	   *shared_filename;
 	workfile_set *work_set; /* workfile set to use when using workfile manager */
+	bool		external_work_set; /* caller owns the set and retained files */
 	int64		remaining_tuples; /* number of tuples remaining */
 
 	/*
@@ -548,7 +549,7 @@ tuplestore_end(Tuplestorestate *state)
 		BufFileClose(state->myfile);
 	if (state->share_status == TSHARE_WRITER)
 		BufFileDeleteFileSet(&state->fileset->fs, state->shared_filename, false);
-	if (state->work_set)
+	if (state->work_set && !state->external_work_set)
 		workfile_mgr_close_set(state->work_set);
 	if (state->shared_filename)
 		pfree(state->shared_filename);
@@ -1693,10 +1694,20 @@ tuplestore_set_instrument(Tuplestorestate *state,
 void
 tuplestore_make_shared(Tuplestorestate *state, SharedFileSet *fileset, const char *filename)
 {
+	state->work_set = workfile_mgr_create_set("SharedTupleStore", filename, true /* hold pin */);
+	tuplestore_make_shared_in_set(state, fileset, filename, state->work_set);
+	state->external_work_set = false;
+}
+
+/* Use one pinned workfile set for multiple independently published stores. */
+void
+tuplestore_make_shared_in_set(Tuplestorestate *state, SharedFileSet *fileset,
+							 const char *filename, workfile_set *work_set)
+{
 	ResourceOwner oldowner;
 
-	state->work_set = workfile_mgr_create_set("SharedTupleStore", filename, true /* hold pin */);
-
+	state->work_set = work_set;
+	state->external_work_set = true;
 	Assert(state->status == TSS_INMEM);
 	Assert(state->tuples == 0);
 	Assert(state->share_status == TSHARE_NOT_SHARED);
@@ -1749,6 +1760,40 @@ tuplestore_freeze(Tuplestorestate *state)
 	dumptuples(state);
 	BufFileExportFileSet(state->myfile);
 	state->frozen = true;
+}
+
+/*
+ * Release a frozen writer's memory and VFDs but leave its files and charge
+ * with the owner of the external workfile set. Readers open them by name.
+ */
+void
+tuplestore_detach_shared(Tuplestorestate *state, WorkFileRetention *retained)
+{
+	Assert(state->share_status == TSHARE_WRITER && state->frozen);
+	Assert(state->external_work_set);
+	BufFileCloseRetained(state->myfile, retained);
+	state->myfile = NULL;
+	state->share_status = TSHARE_READER; /* do not unlink the published file */
+	tuplestore_end(state);
+}
+
+/* Discard a failed writer, including a failure during make_shared_in_set. */
+void
+tuplestore_discard_shared(Tuplestorestate *state)
+{
+	if (state->myfile)
+	{
+		BufFileDiscard(state->myfile);
+		state->myfile = NULL;
+	}
+	else if (state->share_status == TSHARE_WRITER && state->shared_filename)
+	{
+		/* Creation may have failed before the initial BufFile was returned. */
+		BufFileDeleteFileSetForCleanup(&state->fileset->fs,
+										  state->shared_filename, 1);
+	}
+	state->share_status = TSHARE_READER; /* do not retry unlink in tuplestore_end */
+	tuplestore_end(state);
 }
 
 /*

@@ -99,7 +99,15 @@ extern void tuplestore_set_instrument(Tuplestorestate *state,
 
 extern void tuplestore_make_shared(Tuplestorestate *state, SharedFileSet *fileset,
 								   const char *filename);
+struct workfile_set;
+extern void tuplestore_make_shared_in_set(Tuplestorestate *state,
+										 SharedFileSet *fileset, const char *filename,
+										 struct workfile_set *work_set);
 extern void tuplestore_freeze(Tuplestorestate *state);
+struct WorkFileRetention;
+extern void tuplestore_detach_shared(Tuplestorestate *state,
+									struct WorkFileRetention *retained);
+extern void tuplestore_discard_shared(Tuplestorestate *state);
 extern Tuplestorestate *tuplestore_open_shared(SharedFileSet *fileset, const char *filename);
 
 extern bool tuplestore_has_remaining_tuples(Tuplestorestate *state);

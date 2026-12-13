@@ -45,6 +45,8 @@ struct workfile_set;
 extern BufFile *BufFileCreateTemp(char *operation_name, bool interXact);
 extern BufFile *BufFileCreateTempInSet(char *operation_name, bool interXact, struct workfile_set *work_set);
 extern void BufFileClose(BufFile *file);
+extern void BufFileCloseRetained(BufFile *file, WorkFileRetention *retained);
+extern void BufFileDiscard(BufFile *file);
 extern pg_nodiscard size_t BufFileRead(BufFile *file, void *ptr, size_t size);
 extern void BufFileReadExact(BufFile *file, void *ptr, size_t size);
 extern size_t BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eofOK);
@@ -61,6 +63,8 @@ extern BufFile *BufFileOpenFileSet(FileSet *fileset, const char *name,
 								   int mode, bool missing_ok);
 extern void BufFileDeleteFileSet(FileSet *fileset, const char *name,
 								 bool missing_ok);
+extern void BufFileDeleteFileSetForCleanup(FileSet *fileset, const char *name,
+										 uint32 nfiles);
 extern void BufFileTruncateFileSet(BufFile *file, int fileno, off_t offset);
 
 extern void *BufFileReadFromBuffer(BufFile *file, size_t size);
