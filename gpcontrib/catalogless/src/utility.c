@@ -248,6 +248,52 @@ call_utility(PlannedStmt *stmt, const char *text, bool readOnly,
 }
 
 void
+CataloglessExplainInsert(const ExtensibleNode *node, IntoClause *into,
+						 ExplainState *es, const char *text, ParamListInfo params,
+						 QueryEnvironment *env)
+{
+	const CataloglessInsertStmt *insert = (const CataloglessInsertStmt *) node;
+	Query	   *source = copyObject(insert->query);
+	List	   *rewritten;
+	PlannedStmt *plan;
+	instr_time	started,
+				duration;
+	BufferUsage before = pgBufferUsage,
+				usage = {0};
+	bool		force = catalogless_force_planner;
+
+	if (es->analyze)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("EXPLAIN ANALYZE is not supported for catalogless writes")));
+	if (into)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("CREATE TABLE AS EXECUTE cannot use a catalogless INSERT")));
+	TempResultLookupId(insert->relation->relname, insert->vid);
+	source->parentStmtType = PARENTSTMTTYPE_NONE;
+	source->intoPolicy = NULL;
+	rewritten = QueryRewrite(source);
+	if (list_length(rewritten) != 1)
+		elog(ERROR, "unexpected catalogless source rewrite result");
+	INSTR_TIME_SET_CURRENT(started);
+	PG_TRY();
+	{
+		catalogless_force_planner = true;
+		plan = pg_plan_query(linitial_node(Query, rewritten), text, 0, params);
+	}
+	PG_FINALLY();
+	{
+		catalogless_force_planner = force;
+	}
+	PG_END_TRY();
+	INSTR_TIME_SET_CURRENT(duration);
+	INSTR_TIME_SUBTRACT(duration, started);
+	if (es->buffers)
+		BufferUsageAccumDiff(&usage, &pgBufferUsage, &before);
+	ExplainOnePlan(plan, NULL, es, text, params, env, &duration,
+				   es->buffers ? &usage : NULL, 0);
+}
+
+void
 CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 						  ProcessUtilityContext context, ParamListInfo params,
 						  QueryEnvironment *env, DestReceiver *dest, QueryCompletion *qc)
@@ -276,6 +322,14 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		stmt->utilityStmt = (Node *) ctas;
 		node = (Node *) ctas;
 		readOnly = false;
+	}
+	if (Gp_role != GP_ROLE_EXECUTE && CataloglessIsInsert(node))
+	{
+		CataloglessInsertStmt *insert = (CataloglessInsertStmt *) node;
+
+		run_write(insert->query, insert->relation, NULL, insert->vid,
+				  true, text, params, env, qc);
+		return;
 	}
 	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, DropStmt) &&
 		((DropStmt *) node)->removeType == OBJECT_TABLE && TempResultHasEntries())

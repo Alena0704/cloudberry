@@ -33,6 +33,7 @@ ProcessUtility_hook_type catalogless_prev_utility;
 planner_hook_type catalogless_prev_planner;
 set_rel_pathlist_hook_type catalogless_prev_pathlist;
 ExecutorStart_hook_type catalogless_prev_start;
+transform_stmt_hook_type catalogless_prev_transform;
 relation_lookup_hook_type catalogless_prev_relation;
 bool		catalogless_deny_references = false;
 static object_access_hook_type previous_object_access;
@@ -90,6 +91,7 @@ _PG_init(void)
 	object_access_hook = catalogless_object_access;
 	previous_post_parse = post_parse_analyze_hook;
 	post_parse_analyze_hook = catalogless_post_parse;
+	CataloglessRegisterNodeMethods();
 	CataloglessRegisterScanMethods();
 	catalogless_prev_utility = ProcessUtility_hook;
 	ProcessUtility_hook = CataloglessProcessUtility;
@@ -99,6 +101,8 @@ _PG_init(void)
 	set_rel_pathlist_hook = CataloglessSetRelPathlist;
 	catalogless_prev_start = ExecutorStart_hook;
 	ExecutorStart_hook = CataloglessExecutorStart;
+	catalogless_prev_transform = transform_stmt_hook;
+	transform_stmt_hook = CataloglessTransformStmt;
 	catalogless_prev_relation = relation_lookup_hook;
 	relation_lookup_hook = CataloglessRelationLookup;
 }

@@ -111,6 +111,16 @@ extern char *TempResultStoreName(int32 vid, int batch);
 extern struct Tuplestorestate *TempResultOpenReader(int32 vid, int batch);
 extern void TempResultCloseReader(struct Tuplestorestate *store);
 
+/* The extension owns every catalogless plan and utility payload. */
+typedef struct CataloglessInsertStmt
+{
+	ExtensibleNode ext;
+	Query	   *query;
+	RangeVar   *relation;
+	int32		vid;
+} CataloglessInsertStmt;
+
+#define CATALOGLESS_INSERT_NODE "CataloglessInsert"
 #define CATALOGLESS_READ_NODE "CataloglessRead"
 #define CATALOGLESS_WRITE_NODE "CataloglessWrite"
 
@@ -119,11 +129,16 @@ extern int32 TempResultPrepareCreate(RangeVar *rv);
 extern void TempResultPrepareAppend(TempResultEntry *entry);
 extern void TempResultCheckCanDrop(const TempResultEntry *entry);
 extern void TempResultAcquireRef(const char *name, int32 vid, MemoryContext context);
-
+extern void CataloglessRegisterNodeMethods(void);
+extern void CataloglessExplainInsert(const ExtensibleNode *, IntoClause *, ExplainState *,
+									 const char *, ParamListInfo, QueryEnvironment *);
 extern void CataloglessRegisterScanMethods(void);
+extern bool CataloglessIsInsert(Node *node);
 extern bool CataloglessIsRTE(RangeTblEntry *rte, int32 *vid);
 extern TempResultEntry *CataloglessRTEEntry(RangeTblEntry *rte);
 extern bool CataloglessRelationLookup(ParseState *, RelationLookupKind, const RangeVar *, Alias *, bool, bool, RangeTblEntry *, ParseNamespaceItem **);
+extern Query *CataloglessTransformStmt(ParseState *, Node *);
+extern Query *CataloglessTransformInsert(ParseState *, InsertStmt *, TempResultEntry *);
 extern PlannedStmt *CataloglessPlanner(Query *, const char *, int, ParamListInfo, OptimizerOptions *);
 extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeTblEntry *);
 extern void CataloglessExecutorStart(QueryDesc *, int);
@@ -141,6 +156,7 @@ extern ProcessUtility_hook_type catalogless_prev_utility;
 extern planner_hook_type catalogless_prev_planner;
 extern set_rel_pathlist_hook_type catalogless_prev_pathlist;
 extern ExecutorStart_hook_type catalogless_prev_start;
+extern transform_stmt_hook_type catalogless_prev_transform;
 extern relation_lookup_hook_type catalogless_prev_relation;
 extern Oid	CataloglessScanFunction(void);
 

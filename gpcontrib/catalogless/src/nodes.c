@@ -22,6 +22,86 @@
 #include "nodes/print.h"
 #include "nodes/value.h"
 
+static void
+insert_copy(ExtensibleNode *to, const ExtensibleNode *from)
+{
+	CataloglessInsertStmt *dst = (CataloglessInsertStmt *) to;
+	const CataloglessInsertStmt *src = (const CataloglessInsertStmt *) from;
+
+	dst->query = copyObject(src->query);
+	dst->relation = copyObject(src->relation);
+	dst->vid = src->vid;
+}
+
+static bool
+insert_equal(const ExtensibleNode *a, const ExtensibleNode *b)
+{
+	const CataloglessInsertStmt *x = (const CataloglessInsertStmt *) a;
+	const CataloglessInsertStmt *y = (const CataloglessInsertStmt *) b;
+
+	return x->vid == y->vid && equal(x->relation, y->relation) && equal(x->query, y->query);
+}
+
+static void
+insert_out(StringInfo out, const ExtensibleNode *node)
+{
+	const CataloglessInsertStmt *stmt = (const CataloglessInsertStmt *) node;
+	List	   *data = list_make3(makeInteger(stmt->vid), stmt->relation, stmt->query);
+	char	   *text = nodeToString(data);
+
+	appendStringInfoString(out, " :data ");
+	appendStringInfoString(out, text);
+	pfree(text);
+}
+
+static void
+insert_read(ExtensibleNode *node)
+{
+	CataloglessInsertStmt *stmt = (CataloglessInsertStmt *) node;
+	List	   *data;
+	int			length;
+
+	(void) pg_strtok(&length);	/* :data */
+	data = nodeRead(NULL, 0);
+	if (list_length(data) != 3)
+		elog(ERROR, "invalid catalogless INSERT payload");
+	stmt->vid = intVal(linitial(data));
+	stmt->relation = castNode(RangeVar, lsecond(data));
+	stmt->query = castNode(Query, lthird(data));
+}
+
+static Query *
+insert_query(const ExtensibleNode *node)
+{
+	return ((const CataloglessInsertStmt *) node)->query;
+}
+
+static const ExtensibleNodeMethods insert_methods = {
+	.extnodename = CATALOGLESS_INSERT_NODE,
+	.node_size = sizeof(CataloglessInsertStmt),
+	.nodeCopy = insert_copy,.nodeEqual = insert_equal,
+	.nodeOut = insert_out,.nodeRead = insert_read
+};
+static const ExtensibleUtilityMethods insert_utility = {
+	.extnodename = CATALOGLESS_INSERT_NODE,
+	.commandType = CMD_INSERT,.getQuery = insert_query,
+	.explain = CataloglessExplainInsert
+};
+
+void
+CataloglessRegisterNodeMethods(void)
+{
+	RegisterExtensibleNodeMethods(&insert_methods);
+	RegisterExtensibleUtilityMethods(&insert_utility);
+}
+
+bool
+CataloglessIsInsert(Node *node)
+{
+	return node && IsA(node, ExtensibleNode) &&
+		strcmp(((ExtensibleNode *) node)->extnodename, CATALOGLESS_INSERT_NODE) == 0;
+}
+
 List *
 CataloglessPackDesc(TupleDesc desc)
 {

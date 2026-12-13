@@ -162,7 +162,7 @@ CataloglessRelationLookup(ParseState *pstate, RelationLookupKind kind,
 	if (kind == RELATION_LOOKUP_CATALOG)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("\"%s\" is a catalogless temp table", relation->relname),
-						errdetail("Catalogless temp tables support SELECT and DROP TABLE.")));
+						errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.")));
 	TempResultCheckOwner(entry);
 	if (catalogless_deny_references)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -197,6 +197,45 @@ CataloglessRelationLookup(ParseState *pstate, RelationLookupKind kind,
 	nsitem->p_rte->alias = alias ? copyObject(alias) : NULL;
 	*result = nsitem;
 	return true;
+}
+
+Query *
+CataloglessTransformStmt(ParseState *pstate, Node *node)
+{
+	RangeVar   *target = NULL;
+	TempResultEntry *entry;
+
+	if (Gp_role != GP_ROLE_EXECUTE && TempResultHasEntries())
+	{
+		switch (nodeTag(node))
+		{
+			case T_InsertStmt:
+				target = ((InsertStmt *) node)->relation;
+				break;
+			case T_UpdateStmt:
+				target = ((UpdateStmt *) node)->relation;
+				break;
+			case T_DeleteStmt:
+				target = ((DeleteStmt *) node)->relation;
+				break;
+			case T_MergeStmt:
+				target = ((MergeStmt *) node)->relation;
+				break;
+			default:
+				break;
+		}
+		entry = target ? TempResultResolve(target) : NULL;
+		if (entry)
+		{
+			if (IsA(node, InsertStmt))
+				return CataloglessTransformInsert(pstate, (InsertStmt *) node, entry);
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("\"%s\" is a catalogless temp table", target->relname),
+							errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE."),
+							parser_errposition(pstate, target->location)));
+		}
+	}
+	return catalogless_prev_transform ? catalogless_prev_transform(pstate, node) : NULL;
 }
 
 static bool
