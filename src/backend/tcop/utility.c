@@ -85,6 +85,7 @@
 #include "catalog/pg_profile.h"
 #include "cdb/cdbdisp_query.h"
 #include "cdb/cdbendpoint.h"
+#include "cdb/cdbtempresult.h"
 #include "cdb/cdbvars.h"
 
 
@@ -2643,6 +2644,14 @@ ExecDropStmt(DropStmt *stmt, bool isTopLevel)
 {
 	DropStmt   *copyStmt;
 
+	/* Resolve catalogless targets once, before QD removal and QE dispatch. */
+	if (Gp_role != GP_ROLE_EXECUTE && stmt->removeType == OBJECT_TABLE &&
+		TempResultHasEntries())
+	{
+		stmt = copyObject(stmt);
+		stmt->tempResultIds = TempResultResolveDrop(stmt);
+	}
+
 	/* stmt->objects could be modified (e.g.
 	 * CREATE TABLE test_exists(a int, b int);
 	 * DROP TRIGGER IF EXISTS test_trigger_exists ON test_exists;)
@@ -2672,7 +2681,7 @@ ExecDropStmt(DropStmt *stmt, bool isTopLevel)
 	}
 
 	/*
-	 * Dispatch the original, unmodified statement.
+	 * Dispatch the saved statement, including QD-resolved catalogless ids.
 	 *
 	 * Event triggers are not stored in QE nodes, so skip those.
 	 */

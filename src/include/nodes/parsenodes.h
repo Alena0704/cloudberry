@@ -3816,6 +3816,7 @@ typedef struct DropStmt
 {
 	NodeTag		type;
 	List	   *objects;		/* list of names */
+	List	   *tempResultIds;	/* QD-resolved ids parallel to objects; zero for catalog objects */
 	ObjectType	removeType;		/* object type */
 	DropBehavior behavior;		/* RESTRICT or CASCADE behavior */
 	bool		missing_ok;		/* skip error if object is missing? */

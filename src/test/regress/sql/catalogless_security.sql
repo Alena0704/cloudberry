@@ -1,0 +1,184 @@
+-- Privilege, TOAST ownership, metadata and name-resolution checks.
+CREATE ROLE regress_catalogless_user;
+BEGIN;
+SET LOCAL optimizer = off;
+SET LOCAL gp_enable_catalogless_temp = on;
+
+-- Force out-of-line, incompressible input. Matching distribution avoids
+-- relying on Motion serialization to flatten the values for the CTAS.
+CREATE TEMP TABLE cr_source(id int, payload text) DISTRIBUTED BY (id);
+ALTER TABLE cr_source ALTER COLUMN payload SET STORAGE EXTERNAL;
+INSERT INTO cr_source
+SELECT id, (SELECT string_agg(md5(g::text), '') FROM generate_series(1,2000) g)
+FROM generate_series(1,10) id;
+CREATE TEMP TABLE cr_expected AS
+SELECT id, md5(payload) AS digest FROM cr_source DISTRIBUTED BY (id);
+CREATE TEMP TABLE cr_result WITH (catalogless) AS
+SELECT * FROM cr_source DISTRIBUTED BY (id);
+TRUNCATE cr_source;
+DO $$
+BEGIN
+  IF (SELECT count(*) FROM cr_result r JOIN cr_expected e USING (id)
+      WHERE md5(r.payload) = e.digest) <> 10 THEN
+    RAISE EXCEPTION 'catalogless result did not retain its TOAST values';
+  END IF;
+END $$;
+
+-- Greenplum rejects FETCH BACKWARD globally. TempResultScan must nevertheless
+-- advertise its actual executor capabilities (forward-only) to the planner.
+
+PREPARE cr_prepared AS SELECT count(*) FROM cr_result;
+EXECUTE cr_prepared;
+SET LOCAL ROLE regress_catalogless_user;
+DO $$
+BEGIN
+  BEGIN
+    PERFORM count(*) FROM cr_result;
+    RAISE EXCEPTION 'reading another role''s result was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    EXECUTE 'EXECUTE cr_prepared';
+    RAISE EXCEPTION 'cached plan bypassed the owner check';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    EXECUTE 'DROP TABLE cr_result';
+    RAISE EXCEPTION 'dropping another role''s result was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END $$;
+RESET ROLE;
+DEALLOCATE cr_prepared;
+
+-- Check TEMP privilege even when the session already has a temp namespace.
+DO $$
+BEGIN
+  EXECUTE 'REVOKE TEMP ON DATABASE ' || quote_ident(current_database()) || ' FROM PUBLIC';
+END $$;
+SET LOCAL ROLE regress_catalogless_user;
+DO $$
+BEGIN
+  BEGIN
+    EXECUTE 'CREATE TEMP TABLE cr_denied WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY';
+    RAISE EXCEPTION 'creating without TEMP privilege was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END $$;
+RESET ROLE;
+
+-- Validate before registration, so the checks also precede the registry's
+-- prohibition on creating a result inside a subtransaction.
+DO $$
+BEGIN
+  BEGIN
+    EXECUTE 'CREATE TEMP TABLE cr_duplicate WITH (catalogless) AS SELECT 1 AS x, 2 AS x DISTRIBUTED RANDOMLY';
+    RAISE EXCEPTION 'duplicate column names were allowed';
+  EXCEPTION WHEN duplicate_column THEN NULL;
+  END;
+  BEGIN
+    EXECUTE 'CREATE TEMP TABLE cr_record WITH (catalogless) AS SELECT ROW(1,2) AS x DISTRIBUTED RANDOMLY';
+    RAISE EXCEPTION 'a pseudo-type column was allowed';
+  EXCEPTION WHEN invalid_table_definition THEN NULL;
+  END;
+END $$;
+
+CREATE FUNCTION cr_restricted() RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  CREATE TEMP TABLE cr_hidden WITH (catalogless)
+  AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+  RETURN 1;
+END $$;
+DO $$
+BEGIN
+  BEGIN
+    EXECUTE 'CREATE MATERIALIZED VIEW cr_mv AS SELECT cr_restricted() AS id DISTRIBUTED RANDOMLY';
+    RAISE EXCEPTION 'creating inside a security-restricted operation was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END $$;
+ROLLBACK;
+DROP ROLE regress_catalogless_user;
+
+BEGIN;
+SET LOCAL optimizer = off;
+SET LOCAL gp_enable_catalogless_temp = on;
+SET LOCAL search_path = pg_temp, public;
+
+CREATE TEMP TABLE scope_heap0 AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+CREATE TEMP TABLE scope_heap1 AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+CREATE TEMP TABLE scope_heap2 AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+CREATE TEMP TABLE scope_result0 WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+CREATE TEMP TABLE scope_result1 WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+CREATE TEMP TABLE scope_result2 WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+
+DO $$
+DECLARE
+  query text;
+  heap_state text;
+  heap_message text;
+  heap_hint text;
+  result_state text;
+  result_message text;
+  result_hint text;
+BEGIN
+  FOREACH query IN ARRAY ARRAY[
+    -- Forward JOIN reference, as in the SQLancer finding.
+    'SELECT 1 FROM %1$s0 FULL JOIN %1$s1 ON %1$s2.id = %1$s1.id FULL JOIN %1$s2 ON true',
+    -- The real name is hidden by an alias.
+    'SELECT %1$s0.id FROM %1$s0 AS a',
+    -- A comma-separated FROM item is outside the JOIN condition's scope.
+    'SELECT 1 FROM %1$s0, %1$s1 JOIN %1$s2 ON %1$s0.id = %1$s2.id',
+    -- Search parent parse states when producing the alias hint.
+    'SELECT (SELECT %1$s0.id) FROM %1$s0 AS a',
+    -- A CTE of the same name must take precedence over the registry.
+    'WITH %1$s0 AS (SELECT 1 AS id) SELECT %1$s0.id FROM %1$s0 AS a',
+    -- Explicit pg_temp qualification still finds the aliased RTE.
+    'SELECT pg_temp.%1$s0.id FROM pg_temp.%1$s0 AS a'
+  ] LOOP
+    heap_state := NULL;
+    result_state := NULL;
+    BEGIN
+      EXECUTE format(query, 'scope_heap');
+    EXCEPTION WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS heap_state = RETURNED_SQLSTATE,
+        heap_message = MESSAGE_TEXT, heap_hint = PG_EXCEPTION_HINT;
+    END;
+    BEGIN
+      EXECUTE format(query, 'scope_result');
+    EXCEPTION WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS result_state = RETURNED_SQLSTATE,
+        result_message = MESSAGE_TEXT, result_hint = PG_EXCEPTION_HINT;
+    END;
+    IF heap_state IS DISTINCT FROM '42P01'
+       OR result_state IS DISTINCT FROM heap_state
+       OR replace(result_message, 'scope_result', 'scope_heap') IS DISTINCT FROM heap_message
+       OR replace(result_hint, 'scope_result', 'scope_heap') IS DISTINCT FROM heap_hint THEN
+      RAISE EXCEPTION 'scope diagnostic mismatch for %: heap=(%, %, %), catalogless=(%, %, %)',
+        query, heap_state, heap_message, heap_hint,
+        result_state, result_message, result_hint;
+    END IF;
+  END LOOP;
+END $$;
+
+-- The diagnostic-only lookup must not open forbidden catalog operations.
+DO $$
+DECLARE
+  query text;
+BEGIN
+  FOREACH query IN ARRAY ARRAY[
+    'INSERT INTO scope_result0 VALUES (2)',
+    'TRUNCATE scope_result0',
+    'CREATE INDEX scope_result_idx ON scope_result0(id)'
+  ] LOOP
+    BEGIN
+      EXECUTE query;
+      RAISE EXCEPTION 'catalog operation unexpectedly accepted: %', query;
+    EXCEPTION WHEN feature_not_supported THEN NULL;
+    END;
+  END LOOP;
+  IF (SELECT count(*) FROM scope_result0) <> 1 THEN
+    RAISE EXCEPTION 'scope diagnostics changed the result';
+  END IF;
+END $$;
+ROLLBACK;

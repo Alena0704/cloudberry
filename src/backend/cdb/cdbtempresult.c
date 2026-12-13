@@ -63,6 +63,14 @@ static HTAB *tempResultHash = NULL;
 static int32 tempResultIdCounter = 0;
 static bool tempResultXactCbRegistered = false;
 
+/* A reference lives as long as its executor, even before a remote scan opens. */
+typedef struct TempResultQueryRef
+{
+	MemoryContextCallback callback;
+	char		name[NAMEDATALEN];
+	int32		vid;
+} TempResultQueryRef;
+
 /*
  * Reader-side Tuplestorestates currently open in this process.  A scan closes
  * its reader in ExecEnd; whatever is left here (error paths) is closed at
@@ -74,6 +82,8 @@ static void TempResultXactCallback(XactEvent event, void *arg);
 static void TempResultEnsureHash(void);
 static void TempResultReleaseEntry(TempResultEntry *entry);
 static void TempResultCheckNotSubxact(const char *action);
+static void TempResultCheckCanDrop(const TempResultEntry *entry);
+static void TempResultReleaseQueryRef(void *arg);
 
 static void
 TempResultEnsureHash(void)
@@ -323,12 +333,99 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	entry->policy = policy_copy;
 	entry->rowcount = 0;
 	entry->store = NULL;
+	entry->active_readers = 0;
 
 	/* cached plans may have resolved this name to something else */
 	if (Gp_role != GP_ROLE_EXECUTE)
 		ResetPlanCache();
 
 	return entry;
+}
+
+/*
+ * Pin results on the QD for the entire executor lifetime.  A cursor can read
+ * on a reader gang and open its store lazily, so tracking open local
+ * tuplestores alone would let DROP remove files that the cursor still needs.
+ *
+ * The query-context callback also runs if executor startup or execution fails
+ * and ExecEnd is skipped.  Save the identity, not an entry pointer: transaction
+ * cleanup can remove the registry entry before the context is deleted.
+ */
+void
+TempResultAcquireQueryRefs(List *rtable, MemoryContext querycontext)
+{
+	ListCell   *lc;
+
+	Assert(Gp_role != GP_ROLE_EXECUTE);
+	foreach(lc, rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		TempResultEntry *entry;
+		TempResultQueryRef *ref;
+
+		if (rte->rtekind != RTE_TEMPRESULT)
+			continue;
+
+		entry = TempResultLookupId(rte->ctename, rte->tempresid);
+		ref = MemoryContextAlloc(querycontext, sizeof(TempResultQueryRef));
+		strlcpy(ref->name, entry->name, sizeof(ref->name));
+		ref->vid = entry->vid;
+		ref->callback.func = TempResultReleaseQueryRef;
+		ref->callback.arg = ref;
+		MemoryContextRegisterResetCallback(querycontext, &ref->callback);
+		entry->active_readers++;
+	}
+}
+
+static void
+TempResultReleaseQueryRef(void *arg)
+{
+	TempResultQueryRef *ref = (TempResultQueryRef *) arg;
+	TempResultEntry *entry = TempResultLookup(ref->name);
+
+	if (entry != NULL && entry->vid == ref->vid)
+	{
+		Assert(entry->active_readers > 0);
+		entry->active_readers--;
+	}
+}
+
+static void
+TempResultCheckCanDrop(const TempResultEntry *entry)
+{
+	TempResultCheckOwner(entry);
+	if (entry->active_readers > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("cannot DROP TABLE \"%s\" because it is being used by active queries in this session",
+						entry->name)));
+	TempResultCheckNotSubxact("drop");
+}
+
+/*
+ * Resolve every DROP target on the QD before removing any entries.  Carry its
+ * virtual id to all QEs, including those outside the result's distribution
+ * policy: they have no local entry and must not fall through to catalog DDL.
+ * Zero marks an ordinary catalog object.  Keep the list parallel to objects.
+ */
+List *
+TempResultResolveDrop(DropStmt *stmt)
+{
+	List	   *ids = NIL;
+	ListCell   *lc;
+
+	Assert(Gp_role != GP_ROLE_EXECUTE);
+	Assert(stmt->removeType == OBJECT_TABLE);
+	foreach(lc, stmt->objects)
+	{
+		RangeVar   *rv = makeRangeVarFromNameList(lfirst(lc));
+		TempResultEntry *entry = TempResultResolve(rv);
+
+		if (entry != NULL)
+			TempResultCheckCanDrop(entry);
+		ids = lappend_int(ids, entry != NULL ? entry->vid : 0);
+	}
+	return ids;
 }
 
 /*
@@ -359,16 +456,17 @@ TempResultReleaseEntry(TempResultEntry *entry)
  * dispatched DROP statement, on the QE writers.
  */
 void
-TempResultRemove(const char *name)
+TempResultRemove(const char *name, int32 vid)
 {
 	TempResultEntry *entry;
 
 	entry = TempResultLookup(name);
+	/* A nonparticipating QE (or a duplicate DROP target) has no entry. */
 	if (entry == NULL)
 		return;
 
-	TempResultCheckOwner(entry);
-	TempResultCheckNotSubxact("drop");
+	entry = TempResultLookupId(name, vid);
+	TempResultCheckCanDrop(entry);
 
 	TempResultReleaseEntry(entry);
 	hash_search(tempResultHash, name, HASH_REMOVE, NULL);

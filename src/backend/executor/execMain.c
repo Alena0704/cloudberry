@@ -107,6 +107,7 @@
 #include "cdb/cdbexplain.h"             /* cdbexplain_sendExecStats() */
 #include "cdb/cdbplan.h"
 #include "cdb/cdbsubplan.h"
+#include "cdb/cdbtempresult.h"
 #include "cdb/cdbvars.h"
 #include "cdb/ml_ipc.h"
 #include "cdb/cdbmotion.h"
@@ -356,6 +357,11 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 * Attached the plannedstmt from queryDesc
 	 */
 	estate->es_plannedstmt = queryDesc->plannedstmt;
+
+	/* Protect catalogless files even when their scans run only on a reader gang. */
+	if (Gp_role != GP_ROLE_EXECUTE && TempResultHasEntries())
+		TempResultAcquireQueryRefs(queryDesc->plannedstmt->rtable,
+								   estate->es_query_cxt);
 
 	/*
 	 * Fill in external parameters, if any, from queryDesc; and allocate

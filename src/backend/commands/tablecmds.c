@@ -83,6 +83,7 @@
 #include "commands/event_trigger.h"
 #include "commands/policy.h"
 #include "commands/sequence.h"
+#include "cdb/cdbtempresult.h"
 #include "commands/tablecmds.h"
 #include "commands/tablespace.h"
 #include "commands/tag.h"
@@ -1942,6 +1943,38 @@ RemoveRelations(DropStmt *drop)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("DROP INDEX CONCURRENTLY does not support CASCADE")));
+	}
+
+	/*
+	 * Catalogless targets were resolved on the QD, before any entries were
+	 * removed.  A QE outside the result's policy has no registry entry, but
+	 * must still skip the catalog path for that target.  Work on a copy: the
+	 * statement may belong to a cached plan (PL/pgSQL).
+	 */
+	if (drop->removeType == OBJECT_TABLE && drop->tempResultIds != NIL)
+	{
+		List	   *remaining = NIL;
+		ListCell   *idcell;
+
+		Assert(list_length(drop->tempResultIds) == list_length(drop->objects));
+		forboth(cell, drop->objects, idcell, drop->tempResultIds)
+		{
+			RangeVar   *rel = makeRangeVarFromNameList((List *) lfirst(cell));
+			int32		vid = lfirst_int(idcell);
+
+			if (vid != 0)
+				TempResultRemove(rel->relname, vid);
+			else
+				remaining = lappend(remaining, lfirst(cell));
+		}
+		if (remaining == NIL)
+			return;
+		if (list_length(remaining) != list_length(drop->objects))
+		{
+			drop = (DropStmt *) copyObject(drop);
+			drop->objects = remaining;
+			drop->tempResultIds = NIL;
+		}
 	}
 
 	/*

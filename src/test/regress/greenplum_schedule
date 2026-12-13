@@ -405,3 +405,6 @@ test: gp_log_mem_dispatch
 
 # Distributed ANALYZE sampling must not leave an unstarted query portal.
 test: analyze_portal
+
+# Catalogless temporary results (independent transaction-local fixtures).
+test: catalogless_temp catalogless_security

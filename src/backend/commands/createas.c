@@ -25,12 +25,14 @@
 #include "postgres.h"
 
 #include "access/heapam.h"
+#include "access/heaptoast.h"
 #include "access/htup_details.h"
 #include "access/reloptions.h"
 #include "access/sysattr.h"
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "catalog/heap.h"
 #include "catalog/namespace.h"
 #include "catalog/index.h"
 #include "catalog/pg_constraint.h"
@@ -46,6 +48,7 @@
 #include "commands/taskcmds.h"
 #include "commands/trigger.h"
 #include "commands/view.h"
+#include "executor/nodeShareInputScan.h"
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/prep.h"
@@ -69,7 +72,9 @@
 #include "utils/rel.h"
 #include "utils/resgroup.h"
 #include "utils/rls.h"
+#include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/tuplestore.h"
 #include "utils/syscache.h"
 
 #include "catalog/gp_matview_aux.h"
@@ -79,6 +84,7 @@
 #include "cdb/cdbaocsam.h"
 #include "cdb/cdbdisp_query.h"
 #include "cdb/cdboidsync.h"
+#include "cdb/cdbtempresult.h"
 #include "cdb/cdbutil.h"
 #include "cdb/cdbvars.h"
 #include "cdb/memquota.h"
@@ -94,6 +100,7 @@ typedef struct
 	CommandId	output_cid;		/* cmin to insert in output tuples */
 	int			ti_options;		/* table_tuple_insert performance options */
 	BulkInsertState bistate;	/* bulk insert state */
+	TempResultEntry *tempres;	/* catalogless destination, if any */
 } DR_intorel;
 
 typedef struct
@@ -108,6 +115,7 @@ static ObjectAddress create_ctas_internal(List *attrList, IntoClause *into,
 static ObjectAddress create_ctas_nodata(List *tlist, IntoClause *into, QueryDesc *queryDesc);
 
 /* DestReceiver routines for collecting data */
+static void tempresult_initplan(struct QueryDesc *queryDesc);
 static bool intorel_receive(TupleTableSlot *slot, DestReceiver *self);
 static void intorel_shutdown(DestReceiver *self);
 static void intorel_destroy(DestReceiver *self);
@@ -345,7 +353,9 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 
 	Assert(Gp_role != GP_ROLE_EXECUTE);
 
-	/* Check if the relation exists or not */
+	if (into->isTempResult)
+		into = TempResultPrepareInto(into);
+	else
 	{
 		Oid			nspid;
 		Oid			oldrelid;
@@ -460,7 +470,7 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 		 * GPDB_92_MERGE_FIXME: it really should be an optimizer's responsibility
 		 * to correctly set the into-clause and into-policy of the PlannedStmt.
 		 */
-		plan->intoClause = copyObject(stmt->into);
+		plan->intoClause = copyObject(into);
 
 		/*
 		 * Use a snapshot with an updated command ID to ensure this query sees
@@ -501,7 +511,7 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 		/* call ExecutorStart to prepare the plan for execution */
 		ExecutorStart(queryDesc, GetIntoRelEFlags(into));
 
-		if (Gp_role == GP_ROLE_DISPATCH)
+		if (Gp_role == GP_ROLE_DISPATCH && !into->isTempResult)
 			autostats_get_cmdtype(queryDesc, &cmdType, &relationOid);
 
 		/* run the plan to completion */
@@ -521,6 +531,10 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 			((DistributedBy *)(into->distributedBy))->ptype == POLICYTYPE_REPLICATED)
 			queryDesc->es_processed /= ((DistributedBy *)(into->distributedBy))->numsegments;
 
+		if (into->isTempResult)
+			TempResultLookupId(into->rel->relname, into->tempResultId)->rowcount =
+				queryDesc->es_processed;
+
 		/* get object address that intorel_startup saved for us */
 		address = ((DR_intorel *) dest)->reladdr;
 
@@ -529,7 +543,7 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 			SetQueryCompletion(qc, CMDTAG_SELECT, queryDesc->es_processed);
 
 		/* MPP-14001: Running auto_stats */
-		if (Gp_role == GP_ROLE_DISPATCH)
+		if (Gp_role == GP_ROLE_DISPATCH && !into->isTempResult)
 		{
 			bool inFunction = already_under_executor_run() || utility_nested();
 			auto_stats(cmdType, relationOid, queryDesc->es_processed, inFunction);
@@ -790,6 +804,9 @@ CreateTableAsRelExists(CreateTableAsStmt *ctas)
 	ObjectAddress address;
 	IntoClause *into = ctas->into;
 
+	if (into->isTempResult)
+		return TempResultLookup(into->rel->relname) != NULL;
+
 	nspid = RangeVarGetCreationNamespace(into->rel);
 
 	oldrelid = get_relname_relid(into->rel->relname, nspid);
@@ -851,7 +868,8 @@ static void
 intorel_startup_dummy(DestReceiver *self, int operation, TupleDesc typeinfo)
 {
 	/* See intorel_initplan() for explanation */
-	table_dml_init(((DR_intorel *)self)->rel, CMD_INSERT);
+	if (((DR_intorel *) self)->rel)
+		table_dml_init(((DR_intorel *) self)->rel, CMD_INSERT);
 }
 
 /*
@@ -881,6 +899,19 @@ intorel_initplan(struct QueryDesc *queryDesc, int eflags)
 	if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) ||
 		(Gp_role == GP_ROLE_EXECUTE && !Gp_is_writer))
 		return;
+
+	/*
+	 * catalogless temp table.  Do not touch the catalog at all;
+	 * register the result in the session registry and (on the QEs) create
+	 * the backing tuplestore.
+	 */
+	if (into->isTempResult)
+	{
+		if (queryDesc->dest->mydest != DestIntoRel)
+			queryDesc->dest = CreateIntoRelDestReceiver(into);
+		tempresult_initplan(queryDesc);
+		return;
+	}
 
 	/* This code supports both CREATE TABLE AS and CREATE MATERIALIZED VIEW */
 	is_matview = (into->viewQuery != NULL);
@@ -1000,12 +1031,99 @@ intorel_initplan(struct QueryDesc *queryDesc, int eflags)
 }
 
 /*
+ * tempresult_initplan --- counterpart of intorel_initplan for
+ * catalogless temp tables.
+ *
+ * Registers the temp result in the session registry (both on QD and QEs)
+ * and, on the QE writers, creates the backing Tuplestorestate that
+ * intorel_receive will fill.
+ */
+static void
+tempresult_initplan(struct QueryDesc *queryDesc)
+{
+	DR_intorel *myState = (DR_intorel *) queryDesc->dest;
+	IntoClause *into = queryDesc->plannedstmt->intoClause;
+	TupleDesc	typeinfo = queryDesc->tupDesc;
+	TupleDesc	storedesc;
+	TempResultEntry *tre;
+	ListCell   *lc;
+	int			attnum;
+
+	Assert(into != NULL && into->isTempResult);
+
+	/*
+	 * Build the stored tuple descriptor: same as the query output, but
+	 * with the CREATE TABLE AS column names applied, if any.
+	 */
+	storedesc = CreateTupleDescCopy(typeinfo);
+	lc = list_head(into->colNames);
+	for (attnum = 0; attnum < storedesc->natts; attnum++)
+	{
+		if (lc)
+		{
+			namestrcpy(&(TupleDescAttr(storedesc, attnum)->attname),
+					   strVal(lfirst(lc)));
+			lc = lnext(into->colNames, lc);
+		}
+	}
+	if (lc != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("too many column names were specified")));
+
+	CheckAttributeNamesTypes(storedesc, RELKIND_RELATION, 0);
+
+	tre = TempResultRegister(into->rel->relname, into->tempResultId,
+							 storedesc, queryDesc->plannedstmt->intoPolicy);
+
+	/*
+	 * Create the backing tuplestore on the QE writers (and in utility
+	 * mode).  On the QD there is nothing to store: the CTAS plan always
+	 * moves the rows to the segments according to intoPolicy.
+	 *
+	 * The store must live until the end of the transaction, so create it
+	 * in TopMemoryContext.
+	 */
+	if (Gp_role != GP_ROLE_DISPATCH)
+	{
+		MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+		ResourceOwner oldowner = CurrentResourceOwner;
+		char *name = TempResultStoreName(into->tempResultId);
+
+		CurrentResourceOwner = TopTransactionResourceOwner;
+		tre->store = tuplestore_begin_heap(true, false, 10);
+		tuplestore_make_shared(tre->store, get_shareinput_fileset(), name);
+		CurrentResourceOwner = oldowner;
+		pfree(name);
+		MemoryContextSwitchTo(oldcxt);
+	}
+
+	myState->rel = NULL;
+	myState->tempres = tre;
+	FreeTupleDesc(storedesc);
+}
+
+/*
  * intorel_receive --- receive one tuple
  */
 static bool
 intorel_receive(TupleTableSlot *slot, DestReceiver *self)
 {
 	DR_intorel *myState = (DR_intorel *) self;
+
+	if (myState->tempres)
+	{
+		HeapTuple tuple;
+
+		/* Copy out-of-line TOAST values before their source can disappear. */
+		slot_getallattrs(slot);
+		tuple = toast_build_flattened_tuple(myState->tempres->tupdesc,
+										   slot->tts_values, slot->tts_isnull);
+		tuplestore_puttuple(myState->tempres->store, tuple);
+		heap_freetuple(tuple);
+		myState->tempres->rowcount++;
+		return true;
+	}
 
 	/* Nothing to insert if WITH NO DATA is specified. */
 	if (!myState->into->skipData)
@@ -1039,6 +1157,15 @@ intorel_shutdown(DestReceiver *self)
 	DR_intorel *myState = (DR_intorel *) self;
 	IntoClause *into = myState->into;
 	Relation	into_rel = myState->rel;
+
+	/* catalogless temp table --- flush, but keep the store open */
+	if (myState->tempres)
+	{
+		if (myState->tempres->store)
+			tuplestore_freeze(myState->tempres->store);
+		myState->tempres = NULL;
+		return;
+	}
 
 	if (into_rel == NULL)
 		return;

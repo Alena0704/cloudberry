@@ -44,7 +44,7 @@
 
 #include "access/tupdesc.h"
 #include "catalog/gp_distribution_policy.h"
-#include "nodes/primnodes.h"
+#include "nodes/parsenodes.h"
 
 struct Tuplestorestate;				/* avoid including tuplestore.h here */
 
@@ -71,6 +71,7 @@ typedef struct TempResultEntry
 	 * find the file.
 	 */
 	struct Tuplestorestate *store;
+	uint32		active_readers;	/* QD/utility: executor references, including cursors */
 } TempResultEntry;
 
 /* GUC */
@@ -85,7 +86,9 @@ extern TempResultEntry *TempResultResolve(const RangeVar *rv);
 extern IntoClause *TempResultPrepareInto(IntoClause *into);
 extern TempResultEntry *TempResultRegister(const char *name, int32 vid,
 										   TupleDesc tupdesc, GpPolicy *policy);
-extern void TempResultRemove(const char *name);
+extern List *TempResultResolveDrop(DropStmt *stmt);
+extern void TempResultRemove(const char *name, int32 vid);
+extern void TempResultAcquireQueryRefs(List *rtable, MemoryContext querycontext);
 
 /* backing files: written by CTAS (createas.c), read by TempResultScan */
 extern char *TempResultStoreName(int32 vid);
