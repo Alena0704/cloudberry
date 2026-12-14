@@ -2080,7 +2080,15 @@ InitPlan(QueryDesc *queryDesc, int eflags)
 	 */
 	if (queryDesc->plannedstmt->intoClause != NULL)
 	{
-		if (queryDesc->plannedstmt->intoClause->rel)
+		if (queryDesc->plannedstmt->intoClause->cataloglessId)
+		{
+			if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY) &&
+				(Gp_role == GP_ROLE_UTILITY ||
+				 (Gp_role == GP_ROLE_EXECUTE && Gp_is_writer &&
+				  LocallyExecutingSliceIndex(estate) == 0)))
+				queryDesc->dest = CataloglessReceiver(queryDesc);
+		}
+		else if (queryDesc->plannedstmt->intoClause->rel)
 			intorel_initplan(queryDesc, eflags);
 		if (queryDesc->plannedstmt->intoClause->rel == NULL &&
 			queryDesc->plannedstmt->intoClause->ivm && Gp_role == GP_ROLE_EXECUTE)
