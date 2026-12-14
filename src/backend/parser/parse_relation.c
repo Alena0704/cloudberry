@@ -2656,37 +2656,42 @@ addRangeTableEntryForCTE(ParseState *pstate,
 }
 
 /*
- * Add an entry for an ephemeral named relation reference to the pstate's
- * range table (p_rtable).
- * Then, construct and return a ParseNamespaceItem for the new RTE.
- *
- * It is expected that the RangeVar, which up until now is only known to be an
- * ephemeral named relation, will (in conjunction with the QueryEnvironment in
- * the ParseState), create a RangeTblEntry for a specific *kind* of ephemeral
- * named relation, based on enrtype.
- *
- * This is much like addRangeTableEntry() except that it makes an RTE for an
- * ephemeral named relation.
+ * Build a range table entry and namespace item for a query-local or custom
+ * ENR. Return NULL on a miss so the caller can continue with catalog lookup.
  */
 ParseNamespaceItem *
 addRangeTableEntryForENR(ParseState *pstate,
 						 RangeVar *rv,
 						 bool inFromCl)
 {
-	RangeTblEntry *rte = makeNode(RangeTblEntry);
+	RangeTblEntry *rte;
 	Alias	   *alias = rv->alias;
 	char	   *refname = alias ? alias->aliasname : rv->relname;
 	EphemeralNamedRelationMetadata enrmd;
+	const char *plan_name;
 	TupleDesc	tupdesc;
 	int			attno;
 
 	Assert(pstate != NULL);
-	enrmd = get_visible_ENR(pstate, rv->relname);
-	Assert(enrmd != NULL);
+	enrmd = rv->schemaname ? NULL : get_visible_ENR(pstate, rv->relname);
+	if (enrmd)
+		plan_name = enrmd->name;
+	else
+	{
+		ParseENRMatch match;
+
+		if (!lookup_parse_ENR(pstate, rv, CMD_SELECT, &match))
+			return NULL;
+		enrmd = &match.enr->md;
+		plan_name = match.plan_name;
+		Assert(!OidIsValid(enrmd->reliddesc) && enrmd->tupdesc);
+	}
+	rte = makeNode(RangeTblEntry);
 
 	switch (enrmd->enrtype)
 	{
 		case ENR_NAMED_TUPLESTORE:
+		case ENR_CUSTOM:
 			rte->rtekind = RTE_NAMEDTUPLESTORE;
 			break;
 
@@ -2709,8 +2714,8 @@ addRangeTableEntryForENR(ParseState *pstate,
 	rte->eref = makeAlias(refname, NIL);
 	buildRelationAliases(tupdesc, alias, rte->eref);
 
-	/* Record additional data for ENR, including column type info */
-	rte->enrname = enrmd->name;
+	/* A cached query can outlive the binding it was parsed with. */
+	rte->enrname = pstrdup(plan_name);
 	rte->enrtuples = enrmd->enrtuples;
 	rte->coltypes = NIL;
 	rte->coltypmods = NIL;

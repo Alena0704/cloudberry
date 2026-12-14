@@ -2944,6 +2944,8 @@ rel_need_to_separate_outer_query_restrictinfos(PlannerInfo *root, RelOptInfo *re
 			return true;
 
 		case RTE_CTE:
+		case RTE_NAMEDTUPLESTORE:
+			/* The producer may be distributed across multiple segments. */
 			return true;
 
 		case RTE_VOID:

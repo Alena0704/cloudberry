@@ -5,11 +5,8 @@
  *	  relations.  Initial use is for named tuplestores for delta information
  *	  from "normal" relations.
  *
- * The initial implementation uses a list because the number of such relations
- * in any one context is expected to be very small.  If that becomes a
- * performance problem, the implementation can be changed with no other impact
- * on callers, since this is an opaque structure.  This is the reason to
- * require a create function.
+ * Keep ordinary query-local ENRs in registration order. A provider can
+ * register many more names, so keep its list sorted for binary search.
  *
  * Portions Copyright (c) 1996-2023, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -33,6 +30,7 @@
 struct QueryEnvironment
 {
 	List	*namedRelList;
+	bool	ordered;
 	Size	snaplen;
 	Oid 	matviewOid;
 	Oid 	tableid;
@@ -167,19 +165,43 @@ get_visible_ENR_metadata(QueryEnvironment *queryEnv, const char *refname)
 	return NULL;
 }
 
-/*
- * Register a named relation for use in the given environment.
- *
- * If this is intended exclusively for planning purposes, the tstate field can
- * be left NULL;
- */
+/* Find the first name greater than or equal to name in an ordered list. */
+static int
+enr_lower_bound(const List *relations, const char *name)
+{
+	int			low = 0;
+	int			high = list_length(relations);
+
+	while (low < high)
+	{
+		int			mid = low + (high - low) / 2;
+		EphemeralNamedRelation enr = list_nth(relations, mid);
+
+		if (strcmp(enr->md.name, name) < 0)
+			low = mid + 1;
+		else
+			high = mid;
+	}
+	return low;
+}
+
+/* The name must remain stable until the ENR is unregistered. */
 void
 register_ENR(QueryEnvironment *queryEnv, EphemeralNamedRelation enr)
 {
 	Assert(enr != NULL);
 	Assert(get_ENR(queryEnv, enr->md.name) == NULL);
 
-	queryEnv->namedRelList = lappend(queryEnv->namedRelList, enr);
+	if (queryEnv->namedRelList == NIL)
+		queryEnv->ordered = enr->md.enrtype == ENR_CUSTOM;
+	if (queryEnv->ordered)
+	{
+		int			pos = enr_lower_bound(queryEnv->namedRelList, enr->md.name);
+
+		queryEnv->namedRelList = list_insert_nth(queryEnv->namedRelList, pos, enr);
+	}
+	else
+		queryEnv->namedRelList = lappend(queryEnv->namedRelList, enr);
 }
 
 /*
@@ -193,7 +215,7 @@ unregister_ENR(QueryEnvironment *queryEnv, const char *name)
 
 	match = get_ENR(queryEnv, name);
 	if (match)
-		queryEnv->namedRelList = list_delete(queryEnv->namedRelList, match);
+		queryEnv->namedRelList = list_delete_ptr(queryEnv->namedRelList, match);
 }
 
 /*
@@ -209,6 +231,16 @@ get_ENR(QueryEnvironment *queryEnv, const char *name)
 
 	if (queryEnv == NULL)
 		return NULL;
+	if (queryEnv->ordered)
+	{
+		int			pos = enr_lower_bound(queryEnv->namedRelList, name);
+		EphemeralNamedRelation enr;
+
+		if (pos == list_length(queryEnv->namedRelList))
+			return NULL;
+		enr = list_nth(queryEnv->namedRelList, pos);
+		return strcmp(enr->md.name, name) == 0 ? enr : NULL;
+	}
 
 	foreach(lc, queryEnv->namedRelList)
 	{

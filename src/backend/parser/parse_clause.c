@@ -38,6 +38,7 @@
 #include "parser/parse_clause.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
+#include "parser/parse_enr.h"
 #include "parser/parse_expr.h"
 #include "parser/parse_func.h"
 #include "parser/parse_oper.h"
@@ -276,8 +277,9 @@ setTargetTable(ParseState *pstate, RangeVar *relation,
 	 * ENRs hide tables of the same name, so we need to check for them first.
 	 * In contrast, CTEs don't hide tables (for this purpose).
 	 */
-	if (relation->schemaname == NULL &&
-		scanNameSpaceForENR(pstate, relation->relname))
+	if ((relation->schemaname == NULL &&
+		 scanNameSpaceForENR(pstate, relation->relname)) ||
+		lookup_parse_ENR(pstate, relation, CMD_UNKNOWN, NULL))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
@@ -1230,19 +1232,12 @@ getNSItemForSpecialRelationTypes(ParseState *pstate, RangeVar *rv)
 	CommonTableExpr *cte;
 	Index		levelsup;
 
-	/*
-	 * if it is a qualified name, it can't be a CTE or tuplestore reference
-	 */
-	if (rv->schemaname)
-		return NULL;
-
-	cte = scanNameSpaceForCTE(pstate, rv->relname, &levelsup);
+	/* Only additional query environments can opt into qualified references. */
+	cte = rv->schemaname ? NULL : scanNameSpaceForCTE(pstate, rv->relname, &levelsup);
 	if (cte)
 		nsitem = addRangeTableEntryForCTE(pstate, cte, levelsup, rv, true);
-	else if (scanNameSpaceForENR(pstate, rv->relname))
-		nsitem = addRangeTableEntryForENR(pstate, rv, true);
 	else
-		nsitem = NULL;
+		nsitem = addRangeTableEntryForENR(pstate, rv, true);
 
 	return nsitem;
 }

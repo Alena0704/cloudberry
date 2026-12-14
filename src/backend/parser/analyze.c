@@ -44,6 +44,7 @@
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_cte.h"
+#include "parser/parse_enr.h"
 #include "parser/parse_expr.h"
 #include "parser/parse_func.h"
 #include "parser/parse_merge.h"
@@ -724,6 +725,22 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 	ListCell   *lc;
 	bool		isOnConflictUpdate;
 	AclMode		targetPerms;
+
+	/* A query-local transition table is read-only and takes precedence. */
+	if (stmt->relation->schemaname ||
+		!name_matches_visible_ENR(pstate, stmt->relation->relname))
+	{
+		ParseENRMatch match;
+
+		if (lookup_parse_ENR(pstate, stmt->relation, CMD_INSERT, &match))
+		{
+			if (!match.provider->transformInsert)
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("ephemeral named relation \"%s\" is read-only",
+									   stmt->relation->relname)));
+			return match.provider->transformInsert(pstate, stmt, match.enr);
+		}
+	}
 
 	/* There can't be any outer WITH to worry about */
 	Assert(pstate->p_ctenamespace == NIL);

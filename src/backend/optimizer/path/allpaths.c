@@ -710,6 +710,9 @@ static void
 set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 				 Index rti, RangeTblEntry *rte)
 {
+	bool		provider_enr = rte->rtekind == RTE_NAMEDTUPLESTORE &&
+		!OidIsValid(rte->relid);
+
 	if (IS_DUMMY_REL(rel))
 	{
 		/* We already proved the relation empty, so nothing more to do */
@@ -762,7 +765,7 @@ set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 				/* CTE reference --- fully handled during set_rel_size */
 				break;
 			case RTE_NAMEDTUPLESTORE:
-				/* tuplestore reference --- fully handled during set_rel_size */
+				/* OID-less ENRs get their first path from the hook below. */
 				break;
 			case RTE_RESULT:
 				/* simple Result --- fully handled during set_rel_size */
@@ -778,7 +781,7 @@ set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 	 * Change the path in pathlist if it is a general or segmentgeneral
 	 * path that contains volatile restrictions.
 	 */
-	if (rel->reloptkind == RELOPT_BASEREL)
+	if (rel->reloptkind == RELOPT_BASEREL && !provider_enr)
 		handle_gen_seggen_volatile_path(root, rel);
 
 	/*
@@ -789,6 +792,16 @@ set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 	 */
 	if (set_rel_pathlist_hook)
 		(*set_rel_pathlist_hook) (root, rel, rti, rte);
+
+	if (provider_enr)
+	{
+		if (rel->pathlist == NIL)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("no scan path for ephemeral named relation \"%s\"",
+								   rte->eref->aliasname)));
+		if (rel->reloptkind == RELOPT_BASEREL)
+			handle_gen_seggen_volatile_path(root, rel);
+	}
 
 	if (rel->upperrestrictinfo)
 	{
@@ -3662,9 +3675,15 @@ set_namedtuplestore_pathlist(PlannerInfo *root, RelOptInfo *rel,
 	Relids		required_outer;
 	Relation	relation = NULL;
 
-	relation = relation_open(rte->relid, NoLock);
-	/* Mark rel with estimated output rows, width, etc */
 	set_namedtuplestore_size_estimates(root, rel);
+
+	/*
+	 * An ENR described by a TupleDesc alone has no distribution policy
+	 * to inherit. Its provider supplies a path via set_rel_pathlist_hook.
+	 */
+	if (!OidIsValid(rte->relid))
+		return;
+	relation = relation_open(rte->relid, NoLock);
 
 	/*
 	 * We don't support pushing join clauses into the quals of a tuplestore
