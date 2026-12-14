@@ -136,8 +136,8 @@ read_begin(CustomScanState *css, EState *estate, int eflags)
 }
 
 /*
- * The scan slot borrows this aligned storage until the next call. Keep it
- * outside the per-tuple context. Nothing needs copying when the row grows.
+ * Readers lend this aligned storage to a slot until its next clear. Writers
+ * use it for projected rows. No old bytes are needed when growing it.
  */
 static inline char *
 row_buffer(CataloglessState *state, Size size)
@@ -150,8 +150,14 @@ row_buffer(CataloglessState *state, Size size)
 			elog(ERROR, "invalid catalogless row size %zu", size);
 		if (state->row)
 			pfree(state->row);
-		state->row_capacity = Min(pg_nextpower2_size_t(size), MaxAllocSize);
+		/* Avoid rounding a large value up by hundreds of megabytes. */
+		if (size > 1024 * 1024)
+			state->row_capacity = Min(TYPEALIGN(1024 * 1024, size), MaxAllocSize);
+		else
+			state->row_capacity = pg_nextpower2_size_t(size);
 		state->row = MemoryContextAlloc(context, state->row_capacity);
+		/* MinimalTuple padding is omitted from the stream. */
+		memset(state->row, 0, MINIMAL_TUPLE_DATA_OFFSET);
 	}
 	return state->row;
 }
@@ -418,6 +424,75 @@ write_begin(CustomScanState *css, EState *estate, int eflags)
 	css->custom_ps = list_make1(child);
 }
 
+/*
+ * Projected and virtual slots need a physical representation. Cloudberry's
+ * heaptuple_form_to reports the required capacity on a short buffer.
+ */
+static HeapTuple
+form_row(CataloglessState *state, TupleTableSlot *slot)
+{
+	TupleDesc	desc = state->entry->tupdesc;
+	uint32		size = state->row_capacity;
+	HeapTuple	tuple;
+
+	slot_getallattrs(slot);
+	tuple = heaptuple_form_to(desc, slot->tts_values, slot->tts_isnull,
+							  (HeapTuple) state->row, &size);
+	if (unlikely(!tuple))
+	{
+		HeapTuple	buffer = (HeapTuple) row_buffer(state, size);
+
+		tuple = heaptuple_form_to(desc, slot->tts_values, slot->tts_isnull,
+								  buffer, &size);
+		if (!tuple)
+			elog(ERROR, "catalogless tuple size changed during serialization");
+	}
+	return tuple;
+}
+
+/*
+ * Only borrow a physical tuple while its slot is current. The stream copies
+ * the payload before the child advances. A short physical tuple can have
+ * missing attributes whose defaults belong to the source descriptor.
+ */
+static void
+write_row(CataloglessState *state, TupleTableSlot *slot)
+{
+	TupleDesc	desc = state->entry->tupdesc;
+	HeapTuple	tuple = NULL;
+	bool		free_tuple = false;
+
+	if (slot->tts_ops->get_minimal_tuple)
+	{
+		MinimalTuple mtup = ExecFetchSlotMinimalTuple(slot, NULL);
+
+		if (!HeapTupleHeaderHasExternal(mtup) &&
+			HeapTupleHeaderGetNatts(mtup) == desc->natts)
+		{
+			TempResultWriteTuple(state->store, mtup->t_len,
+								 (char *) mtup + MINIMAL_TUPLE_DATA_OFFSET);
+			return;
+		}
+	}
+	else if (slot->tts_ops->get_heap_tuple)
+		tuple = ExecFetchSlotHeapTuple(slot, false, NULL);
+	else
+		tuple = form_row(state, slot);
+
+	/* Never leave references to another table's TOAST storage in the file. */
+	if (!tuple || HeapTupleHasExternal(tuple) ||
+		HeapTupleHeaderGetNatts(tuple->t_data) != desc->natts)
+	{
+		slot_getallattrs(slot);
+		tuple = toast_build_flattened_tuple(desc, slot->tts_values, slot->tts_isnull);
+		free_tuple = true;
+	}
+	TempResultWriteTuple(state->store, tuple->t_len - MINIMAL_TUPLE_OFFSET,
+						 (char *) tuple->t_data + offsetof(HeapTupleHeaderData, t_infomask2));
+	if (free_tuple)
+		heap_freetuple(tuple);
+}
+
 static TupleTableSlot *
 write_exec(CustomScanState *css)
 {
@@ -453,21 +528,11 @@ write_exec(CustomScanState *css)
 		elog(ERROR, "catalogless writer has no initialized input plan");
 	for (;;)
 	{
-		HeapTuple	tuple;
-		uint32		len;
-
 		slot = ExecProcNode(child);
 		if (TupIsNull(slot))
 			break;
 		CHECK_FOR_INTERRUPTS();
-		slot_getallattrs(slot);
-		tuple = toast_build_flattened_tuple(state->entry->tupdesc, slot->tts_values, slot->tts_isnull);
-		/* Write a MinimalTuple without allocating a second copy of the row. */
-		len = tuple->t_len - MINIMAL_TUPLE_OFFSET;
-		TempResultWrite(state->store, &len, sizeof(len));
-		TempResultWrite(state->store, (char *) tuple->t_data + MINIMAL_TUPLE_OFFSET + MINIMAL_TUPLE_DATA_OFFSET,
-						len - MINIMAL_TUPLE_DATA_OFFSET);
-		heap_freetuple(tuple);
+		write_row(state, slot);
 		count++;
 	}
 	TempResultFinishWriter(state->entry, state->store);
