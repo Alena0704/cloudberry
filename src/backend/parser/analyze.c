@@ -92,7 +92,8 @@ typedef struct QueryNodeSearchContext
 	bool       found;
 } QueryNodeSearchContext;
 
-/* Hook for plugins to get control at end of parse analysis */
+/* Hooks for statement transformation and the end of parse analysis */
+transform_stmt_hook_type transform_stmt_hook = NULL;
 post_parse_analyze_hook_type post_parse_analyze_hook = NULL;
 
 static Query *transformOptionalSelectInto(ParseState *pstate, Node *parseTree);
@@ -443,6 +444,30 @@ transformStmt(ParseState *pstate, Node *parseTree)
 	}
 #endif							/* RAW_EXPRESSION_COVERAGE_TEST */
 
+	if (transform_stmt_hook)
+		result = (*transform_stmt_hook) (pstate, parseTree);
+	else
+		result = standard_transformStmt(pstate, parseTree);
+
+	/* Mark as original query until we learn differently */
+	result->querySource = QSRC_ORIGINAL;
+	result->canSetTag = true;
+
+	if (pstate->p_hasDynamicFunction)
+		result->hasDynamicFunctions = true;
+
+	return result;
+}
+
+/*
+ * Transform this statement without re-entering the hook chain.  Nested
+ * statements still go through transformStmt() with their own parse state.
+ */
+Query *
+standard_transformStmt(ParseState *pstate, Node *parseTree)
+{
+	Query	   *result;
+
 	/*
 	 * Caution: when changing the set of statement types that have non-default
 	 * processing here, see also stmt_requires_parse_analysis() and
@@ -525,13 +550,6 @@ transformStmt(ParseState *pstate, Node *parseTree)
 			result->utilityStmt = (Node *) parseTree;
 			break;
 	}
-
-	/* Mark as original query until we learn differently */
-	result->querySource = QSRC_ORIGINAL;
-	result->canSetTag = true;
-
-	if (pstate->p_hasDynamicFunction)
-		result->hasDynamicFunctions = true;
 
 	return result;
 }

@@ -27,6 +27,15 @@ typedef void (*post_parse_analyze_hook_type) (ParseState *pstate,
 											  JumbleState *jstate);
 extern PGDLLIMPORT post_parse_analyze_hook_type post_parse_analyze_hook;
 
+/*
+ * Called for each statement, including nested queries, rules and SQL bodies.
+ * Return a Query, delegating to the previous hook or standard_transformStmt()
+ * for normal analysis.  Copy the raw tree before rewriting it and respect
+ * stmt_requires_parse_analysis() and analyze_requires_snapshot().
+ */
+typedef Query *(*transform_stmt_hook_type) (ParseState *pstate, Node *parseTree);
+extern PGDLLIMPORT transform_stmt_hook_type transform_stmt_hook;
+
 
 extern Query *parse_analyze_fixedparams(RawStmt *parseTree, const char *sourceText,
 										const Oid *paramTypes, int numParams, QueryEnvironment *queryEnv);
@@ -49,6 +58,7 @@ extern List *transformUpdateTargetList(ParseState *pstate,
 									   List *origTlist);
 extern Query *transformTopLevelStmt(ParseState *pstate, RawStmt *parseTree);
 extern Query *transformStmt(ParseState *pstate, Node *parseTree);
+extern Query *standard_transformStmt(ParseState *pstate, Node *parseTree);
 
 extern bool stmt_requires_parse_analysis(RawStmt *parseTree);
 extern bool analyze_requires_snapshot(RawStmt *parseTree);
