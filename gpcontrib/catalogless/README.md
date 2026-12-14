@@ -1,0 +1,114 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# Catalogless temporary results
+
+Load `catalogless` through `shared_preload_libraries` on the coordinator
+and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
+in the target database. The server must include the statement transformation
+hook and the MPP plan and workfile fixes used by this extension.
+
+## Lifetime
+
+A superuser can enable creation with `SET catalogless.enable = on`. Disabling
+creation leaves existing results accessible. As with ordinary temporary
+tables, the default is now **ON COMMIT PRESERVE ROWS**. To retain the earlier
+transaction lifetime, specify **ON COMMIT DROP** explicitly.
+
+```sql
+SET catalogless.enable = on;
+
+CREATE TEMP TABLE stage WITH (catalogless) AS
+SELECT i AS id FROM generate_series(1, 3) i DISTRIBUTED BY (id);
+
+-- This works in autocommit. The CREATE has already committed.
+SELECT count(*) FROM stage;  -- 3
+
+BEGIN;
+INSERT INTO stage SELECT id + 3 FROM stage;
+SELECT count(*) FROM stage;  -- 6
+ROLLBACK;
+SELECT count(*) FROM stage;  -- 3
+
+BEGIN;
+CREATE TEMP TABLE scratch WITH (catalogless) ON COMMIT DELETE ROWS AS
+SELECT * FROM stage DISTRIBUTED BY (id);
+CREATE TEMP TABLE once_only WITH (catalogless) ON COMMIT DROP AS
+SELECT * FROM stage DISTRIBUTED BY (id);
+COMMIT;
+
+SELECT count(*) FROM scratch;  -- 0
+DROP TABLE stage, scratch;
+```
+
+| Action | After a successful commit |
+| --- | --- |
+| Omitted or `ON COMMIT PRESERVE ROWS` | Keep the name, columns, distribution and rows in this session |
+| `ON COMMIT DELETE ROWS` | Keep the name, columns and distribution. Release the workfiles. The next INSERT creates fresh files |
+| `ON COMMIT DROP` | Release the entire result. With autocommit this happens when CREATE finishes |
+
+A rollback removes new results, restores dropped names and discards appends
+since the last commit. Rolling back to a savepoint restores the state at
+that savepoint. Dropping a previously committed result retains its disk
+charges until the transaction commits because rollback can restore it.
+
+`DISCARD TEMP` clears the session's results and supports rollback.
+`DISCARD ALL` also clears them. Cloudberry emits its usual notice for
+`DISCARD ALL`. Disconnecting releases the files. If the writer gang is lost
+and Cloudberry resets the distributed session, its temporary results are lost
+as well. With connection pooling, use session affinity and clear temporary
+objects before reusing a backend for another client.
+
+## Storage and visibility
+
+The coordinator remembers the visible identity and row descriptor in memory.
+A writer on each participating segment owns one stream of inter-transaction
+temporary files. Each physical component is at most 1 GiB. Writers register
+all components in one workfile set. The file layer keeps the bytes charged
+across commits until truncation or close. Inter-transaction files use the
+database's default tablespace. The usual `temp_file_limit` and Cloudberry
+workfile limits apply.
+
+The extension reserves a shared path directory at startup on each instance,
+sized for `gp_workfile_max_entries` components. Each key contains the session
+ID, result ID and component number. Reader processes open the matching paths
+read-only and close their own handles. Only the writer removes components.
+A command flushes the last marker before publishing its batch count. A scan
+reads exactly the batches visible at executor startup, including for a
+cursor or an INSERT that reads its own target.
+
+Each result remembers the committed batch count, row count and local byte
+offset. A savepoint saves the same information on first modification.
+During distributed two-phase commit, writer processes keep the old position
+until the prepared transaction's outcome is known. A failed tail truncation
+prevents further appends on that writer. Drop and recreate the result to
+resume writing.
+
+The session registry allows up to 1,024 identities including hidden entries
+retained for rollback. Results have no relation OID or per-result catalog
+dependencies. Use built-in non-composite columns, built-in collations and
+built-in distribution operator classes. Supported operations include SELECT,
+append-only INSERT and DROP TABLE. Queries involving these results use the
+PostgreSQL planner, including in sessions with ORCA enabled.
+
+## Regression tests
+
+Run `make -C gpcontrib/catalogless installcheck` against the preloaded
+cluster with the usual regression modules installed. The session test covers
+autocommit, prepared statements, savepoints, full rollback, all three commit
+actions and DISCARD. The workfile test checks retained byte charges and
+rollback after failed appends.
