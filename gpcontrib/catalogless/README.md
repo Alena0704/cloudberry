@@ -138,6 +138,29 @@ A command flushes the last marker before publishing its batch count. A scan
 reads exactly the batches visible at executor startup, including for a
 cursor or an INSERT that reads its own target.
 
+### Row storage and memory
+
+The version 1 stream starts with a version word. Each row has a length and
+the body of a flattened MinimalTuple with its leading padding omitted.
+A zero length ends one SQL command, even when it produced no rows. Rows can
+span I/O buffers and file components. Neither boundary changes `nbatches`.
+
+The scan slot borrows aligned, query-owned memory until the next clear.
+Whole-row references use the same storage for the composite Datum and its
+fields. Consumers retaining a row across calls must copy or materialize it.
+Writers copy self-contained heap and minimal tuples directly from the
+input slot. They reuse scratch space for projected rows and rebuild tuples
+with missing fields or external TOAST references. Scratch buffers grow to
+fit the largest row processed by that node and survive rescans.
+
+An experimental layout stored aligned tuples in 256 KiB blocks. It sped up
+scans of narrow rows, but a pair of integers took 24 bytes per row versus
+18 in the current stream on the test platform. The extra bytes count toward
+workfile limits. The compact layout also wrote wide rows faster in the
+[stream benchmark](#stream-benchmark), so the extension keeps version 1.
+
+### Transaction boundaries
+
 Each result remembers the committed batch count, row count and local byte
 offset. A savepoint saves the same information on first modification.
 During distributed two-phase commit, writer processes keep the old position
@@ -192,7 +215,8 @@ catalogless result. Source setup and DROP are outside the measured interval.
 
 Each active stream has a buffer of `BLCKSZ` bytes by default. To compare
 32, 128, 256 and 1024 KiB, rebuild the module from clean objects for each
-size using `COPT=-DCATALOGLESS_BUFFER_SIZE=131072` for 128 KiB, for example.
+size. For example, pass `COPT=-DCATALOGLESS_BUFFER_SIZE=131072` on the
+`make` command line for 128 KiB.
 Install the same build on all nodes and restart the test cluster between
 runs. Keep the datasets and server settings fixed and repeat in reverse
 order to check for drift.
