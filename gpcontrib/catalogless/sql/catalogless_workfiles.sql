@@ -108,6 +108,45 @@ SELECT repeat('x',30000) AS payload DISTRIBUTED REPLICATED;
 SELECT sum(length(payload)) = 30000 AS drop_released_temp_charge FROM clw;
 ROLLBACK;
 RESET temp_file_limit;
+-- Keep charges across COMMIT. A failed append cannot spend or release
+-- the previously committed prefix. A rolled-back DROP keeps it as well.
+SET gp_workfile_limit_per_query = '32kB';
+CREATE TEMP TABLE clw_session WITH (catalogless) AS
+SELECT repeat('x', 20000) AS payload DISTRIBUTED REPLICATED;
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO clw_session SELECT repeat('y', 20000);
+    RAISE EXCEPTION 'workfile charge was lost at COMMIT';
+  EXCEPTION WHEN insufficient_resources THEN
+    RAISE NOTICE 'committed workfile charge enforced';
+  END;
+END $$;
+RESET gp_workfile_limit_per_query;
+SET temp_file_limit = '32kB';
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO clw_session SELECT repeat('y', 20000);
+    RAISE EXCEPTION 'temp file charge was lost at COMMIT';
+  EXCEPTION WHEN configuration_limit_exceeded THEN
+    RAISE NOTICE 'committed temp file charge enforced';
+  END;
+END $$;
+RESET temp_file_limit;
+BEGIN;
+DROP TABLE clw_session;
+ROLLBACK;
+INSERT INTO clw_session VALUES ('ok');
+DO $$
+BEGIN
+  IF (SELECT sum(length(payload)) FROM clw_session) IS DISTINCT FROM 20002 OR
+     (SELECT bool_and(files = 1 AND bytes BETWEEN 20002 AND 21000)
+        FROM clw_usage) IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'unexpected workfile accounting after rollback';
+  END IF;
+END $$;
+DROP TABLE clw_session;
 SELECT count(*) = 0 AS no_retained_charges FROM clw_usage;
 DROP VIEW clw_usage;
 DROP FUNCTION clw_entries();
