@@ -2069,6 +2069,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 		case T_TableFuncScan:
 		case T_ValuesScan:
 		case T_CteScan:
+		case T_NamedTuplestoreScan:
 		case T_WorkTableScan:
 			ExplainScanTarget((Scan *) plan, es);
 			break;
