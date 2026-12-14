@@ -1,0 +1,760 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "postgres.h"
+#include "catalogless_internal.h"
+#include "access/xact.h"
+#include "catalog/heap.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
+#include "cdb/cdbdisp_query.h"
+#include "cdb/cdbllize.h"
+#include "cdb/cdbvars.h"
+#include "cdb/memquota.h"
+#include "commands/createas.h"
+#include "commands/defrem.h"
+#include "commands/explain.h"
+#include "commands/extension.h"
+#include "commands/prepare.h"
+#include "executor/executor.h"
+#include "parser/parse_type.h"
+#include "utils/lsyscache.h"
+#include "fmgr.h"
+#include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "rewrite/rewriteHandler.h"
+#include "tcop/pquery.h"
+#include "tcop/tcopprot.h"
+#include "utils/builtins.h"
+#include "utils/regproc.h"
+#include "utils/resgroup.h"
+#include "utils/snapmgr.h"
+
+static bool
+catalogless_option(CreateTableAsStmt *stmt)
+{
+	IntoClause *into = stmt->into;
+	List	   *options = NIL;
+	DefElem    *found = NULL;
+	ListCell   *lc;
+
+	foreach(lc, into->options)
+	{
+		DefElem    *def = (DefElem *) lfirst(lc);
+
+		if (IsA(def, DefElem) &&
+			def->defnamespace == NULL &&
+			pg_strcasecmp(def->defname, "catalogless") == 0)
+		{
+			if (found != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_SYNTAX_ERROR),
+						 errmsg("conflicting or redundant options")));
+			found = def;
+		}
+		else
+			options = lappend(options, def);
+	}
+
+	if (found == NULL)
+		return false;
+
+	into->options = options;
+	if (!defGetBoolean(found))
+		return false;
+
+	if (into->options != NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("unrecognized parameter \"%s\" for catalogless temp table",
+						((DefElem *) linitial(into->options))->defname)));
+	if (into->accessMethod != NULL || into->tableSpaceName != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("catalogless temp tables do not support USING or TABLESPACE")));
+	if (stmt->objtype == OBJECT_MATVIEW)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("catalogless is not supported for materialized views")));
+	if (into->rel->relpersistence != RELPERSISTENCE_TEMP)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("catalogless requires TEMP"),
+				 errhint("Use CREATE TEMP TABLE ... WITH (catalogless) AS ...")));
+	if (into->rel->schemaname != NULL &&
+		strcmp(into->rel->schemaname, "pg_temp") != 0 &&
+		!isTempNamespace(LookupExplicitNamespace(into->rel->schemaname, true)))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+				 errmsg("catalogless temp tables cannot be created in a named schema")));
+	if (into->skipData)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("catalogless temp tables: WITH NO DATA is not supported")));
+	if (IsA(stmt->query, ExecuteStmt))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("catalogless temp tables: CREATE TABLE AS EXECUTE is not supported")));
+	return true;
+}
+
+
+static void
+run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
+		  bool append, bool spi, const char *text, ParamListInfo params,
+		  QueryEnvironment *queryEnv, QueryCompletion *qc)
+{
+	List	   *rewritten;
+	PlannedStmt *plan;
+	QueryDesc  *desc;
+	TupleDesc	storedesc;
+	TempResultEntry *entry = NULL;
+	GpPolicy   *policy;
+	ListCell   *lc;
+	int			i;
+	uint64		count;
+	bool		force = catalogless_force_planner;
+
+	PreventCommandIfParallelMode(append ? "INSERT" : "CREATE TABLE AS");
+	if (append)
+	{
+		entry = TempResultLookupId(relation->relname, vid);
+		TempResultPrepareAppend(entry);
+	}
+	else
+		vid = TempResultAssignId();
+	query = copyObject(query);
+	rewritten = QueryRewrite(query);
+	if (list_length(rewritten) != 1)
+		elog(ERROR, "unexpected catalogless source rewrite result");
+	query = linitial_node(Query, rewritten);
+	query->parentStmtType = PARENTSTMTTYPE_CTAS;
+	PG_TRY();
+	{
+		catalogless_force_planner = true;
+		plan = pg_plan_query(query, text, 0, params);
+	}
+	PG_FINALLY();
+	{
+		catalogless_force_planner = force;
+	}
+	PG_END_TRY();
+	storedesc = ExecCleanTypeFromTL(plan->planTree->targetlist);
+	if (into)
+	{
+		lc = list_head(into->colNames);
+		for (i = 0; i < storedesc->natts && lc; i++, lc = lnext(into->colNames, lc))
+			namestrcpy(&TupleDescAttr(storedesc, i)->attname, strVal(lfirst(lc)));
+		if (lc)
+			ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("too many column names were specified")));
+	}
+	CheckAttributeNamesTypes(storedesc, RELKIND_RELATION, 0);
+	policy = plan->intoPolicy;
+	if (Gp_role == GP_ROLE_UTILITY && !policy)
+		policy = makeGpPolicy(POLICYTYPE_ENTRY, 0, -1);
+	if (append)
+	{
+		if (!equalTupleDescs(storedesc, entry->tupdesc, false) || !GpPolicyEqual(policy, entry->policy))
+			elog(ERROR, "catalogless INSERT target metadata changed");
+	}
+	else
+		entry = TempResultRegister(relation->relname, vid, storedesc, policy, into->onCommit);
+	TempResultBeginWrite(entry);
+	/* Dispatch the output contract, never backend-local pointers. */
+	plan->intoClause = makeNode(IntoClause);
+	plan->intoClause->rel = copyObject(relation);
+	plan->intoClause->onCommit = entry->oncommit;
+	plan->intoClause->cataloglessId = vid;
+	plan->intoClause->cataloglessBatches = entry->nbatches;
+	plan->intoClause->cataloglessAppend = append;
+	if (into)
+		plan->intoClause->colNames = copyObject(into->colNames);
+	PushCopiedSnapshot(GetActiveSnapshot());
+	UpdateActiveSnapshotCommandId();
+	desc = CreateQueryDesc(plan, text, GetActiveSnapshot(), InvalidSnapshot,
+						   None_Receiver, params, queryEnv, 0);
+	check_and_unassign_from_resgroup(plan);
+	plan->query_mem = ResourceManagerGetQueryMemoryLimit(plan);
+	ExecutorStart(desc, 0);
+	ExecutorRun(desc, ForwardScanDirection, 0, true);
+	ExecutorFinish(desc);
+	ExecutorEnd(desc);
+	count = desc->es_processed;
+	if (GpPolicyIsReplicated(policy))
+		count /= policy->numsegments;
+	if (Gp_role == GP_ROLE_DISPATCH)
+	{
+		TempResultPublish(entry);
+		entry->rowcount += count;
+	}
+	if (qc)
+		SetQueryCompletion(qc, append && !spi ? CMDTAG_INSERT : CMDTAG_SELECT, count);
+	FreeQueryDesc(desc);
+	PopActiveSnapshot();
+	FreeTupleDesc(storedesc);
+}
+
+static bool
+is_append_target(Node *node)
+{
+	return node && IsA(node, InsertStmt) &&
+		TempResultResolve(((InsertStmt *) node)->relation) != NULL;
+}
+
+/* SQL PREPARE rejects utility queries. Preserve the raw INSERT for reanalysis. */
+static void
+prepare_append(PrepareStmt *prepare, PlannedStmt *stmt, const char *text,
+			   QueryEnvironment *env)
+{
+	RawStmt    *raw = makeNode(RawStmt);
+	CachedPlanSource *source;
+	Query	   *query;
+	ParseState *pstate = make_parsestate(NULL);
+	int			nargs = list_length(prepare->argtypes);
+	Oid		   *types = nargs ? palloc_array(Oid, nargs) : NULL;
+	ListCell   *lc;
+	int			i = 0;
+
+	if (!prepare->name[0])
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PSTATEMENT_DEFINITION),
+						errmsg("invalid statement name: must not be empty")));
+	raw->stmt = copyObject(prepare->query);
+	raw->stmt_location = stmt->stmt_location;
+	raw->stmt_len = stmt->stmt_len;
+	source = CreateCachedPlan(raw, text, CMDTAG_INSERT);
+	pstate->p_sourcetext = text;
+	pstate->p_queryEnv = env;
+
+	foreach(lc, prepare->argtypes)
+		types[i++] = typenameTypeId(pstate, lfirst_node(TypeName, lc));
+	free_parsestate(pstate);
+	query = parse_analyze_varparams(raw, text, &types, &nargs, env);
+	for (i = 0; i < nargs; i++)
+		if (!OidIsValid(types[i]) || types[i] == UNKNOWNOID)
+			ereport(ERROR, (errcode(ERRCODE_INDETERMINATE_DATATYPE),
+							errmsg("could not determine data type of parameter $%d", i + 1)));
+	CompleteCachedPlan(source, QueryRewrite(query), NULL, T_InsertStmt,
+					   types, nargs, NULL, NULL, CURSOR_OPT_PARALLEL_OK, true);
+	StorePreparedStatement(prepare->name, source, true);
+}
+
+/* A virtual table cannot be a member of an extension being installed. */
+static bool
+skip_existing_result(const char *name, bool if_not_exists)
+{
+	if (!if_not_exists)
+		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
+						errmsg("relation \"%s\" already exists", name),
+						errdetail("\"%s\" is a catalogless temp table.", name)));
+	if (creating_extension)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("catalogless temp table \"%s\" is not a member of extension \"%s\"",
+							   name, get_extension_name(CurrentExtensionObject))));
+	ereport(NOTICE, (errcode(ERRCODE_DUPLICATE_TABLE),
+					 errmsg("relation \"%s\" already exists, skipping", name)));
+	return true;
+}
+
+/* CREATE checks the destination namespace, regardless of FROM visibility. */
+static bool
+skip_create(RangeVar *rv, bool if_not_exists)
+{
+	if (!TempResultLookup(rv->relname) ||
+		!isTempNamespace(RangeVarGetCreationNamespace(rv)))
+		return false;
+	return skip_existing_result(rv->relname, if_not_exists);
+}
+
+/*
+ * Check both execution and EXPLAIN before planning the source.  For ordinary
+ * CTAS, core handles catalog entries.  For a catalogless target we bypass
+ * core execution, so use its helper to initialize pg_temp and check pg_class.
+ */
+static bool
+skip_ctas(CreateTableAsStmt *ctas, bool catalogless)
+{
+	/* Check eligibility before IF NOT EXISTS or creation of pg_temp. */
+	if (catalogless)
+		TempResultCheckCanCreate();
+
+	return skip_create(ctas->into->rel, ctas->if_not_exists) ||
+		(catalogless && CreateTableAsRelExists(ctas));
+}
+
+/*
+ * ExplainOneUtility cannot see a catalogless target and would plan the
+ * source.  Its ExplainDummyGroup is private, so supply just the skipped
+ * CTAS marker and let core handle the document and result column type.
+ */
+static void
+explain_skipped_ctas(ExplainStmt *stmt, DestReceiver *dest)
+{
+	ExplainState *es = NewExplainState();
+	TupOutputState *out;
+	const char *marker = NULL;
+	ListCell   *lc;
+
+	foreach(lc, stmt->options)
+	{
+		DefElem    *opt = lfirst_node(DefElem, lc);
+		char	   *format;
+
+		if (strcmp(opt->defname, "format") != 0)
+			continue;
+		format = defGetString(opt);
+		if (strcmp(format, "text") == 0)
+			marker = NULL;
+		else if (strcmp(format, "json") == 0)
+		{
+			es->format = EXPLAIN_FORMAT_JSON;
+			marker = "\n  \"CREATE TABLE AS\"";
+		}
+		else if (strcmp(format, "xml") == 0)
+		{
+			es->format = EXPLAIN_FORMAT_XML;
+			marker = "  <CREATE-TABLE-AS />\n";
+		}
+		else if (strcmp(format, "yaml") == 0)
+		{
+			es->format = EXPLAIN_FORMAT_YAML;
+			marker = "- \"CREATE TABLE AS\"";
+		}
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("unrecognized value for EXPLAIN option \"%s\": \"%s\"",
+							opt->defname, format)));
+	}
+
+	out = begin_tup_output_tupdesc(dest, ExplainResultDesc(stmt), &TTSOpsVirtual);
+	if (marker)
+	{
+		ExplainBeginOutput(es);
+		appendStringInfoString(es->str, marker);
+		ExplainEndOutput(es);
+		do_text_output_oneline(out, es->str->data);
+	}
+	end_tup_output(out);
+	pfree(es->str->data);
+}
+
+/* Some utility commands carry lists of names instead of RangeVars. */
+static void
+check_object(ObjectType type, Node *object)
+{
+	List	   *names;
+
+	if (!object || !IsA(object, List))
+		return;
+	names = (List *) object;
+	switch (type)
+	{
+		case OBJECT_COLUMN:
+		case OBJECT_TRIGGER:
+		case OBJECT_RULE:
+		case OBJECT_POLICY:
+		case OBJECT_TABCONSTRAINT:
+			if (list_length(names) < 2)
+				return;
+			names = list_copy_head(names, list_length(names) - 1);
+			break;
+		case OBJECT_TABLE:
+		case OBJECT_VIEW:
+		case OBJECT_MATVIEW:
+		case OBJECT_FOREIGN_TABLE:
+		case OBJECT_SEQUENCE:
+		case OBJECT_INDEX:
+			break;
+		default:
+			return;
+	}
+	CataloglessCheckTarget(NULL, makeRangeVarFromNameList(names));
+}
+
+static void
+check_table_element(Node *element)
+{
+	ListCell   *lc;
+
+	if (!element)
+		return;
+	if (IsA(element, TableLikeClause))
+		CataloglessCheckTarget(NULL, ((TableLikeClause *) element)->relation);
+	else if (IsA(element, Constraint))
+		CataloglessCheckTarget(NULL, ((Constraint *) element)->pktable);
+	else if (IsA(element, ColumnDef))
+	{
+		foreach(lc, ((ColumnDef *) element)->constraints)
+			check_table_element(lfirst(lc));
+	}
+	else if (IsA(element, PartitionCmd))
+		CataloglessCheckTarget(NULL, ((PartitionCmd *) element)->name);
+	else if (IsA(element, RangeVar))
+		CataloglessCheckTarget(NULL, (RangeVar *) element);
+}
+
+/* Return true if IF NOT EXISTS has already completed the command. */
+static bool
+check_utility_targets(Node *node)
+{
+	List	   *targets = NIL;
+	ListCell   *lc;
+
+	switch (nodeTag(node))
+	{
+		case T_CreateStmt:
+		case T_CreateForeignTableStmt:
+			if (skip_create(((CreateStmt *) node)->relation,
+							 ((CreateStmt *) node)->if_not_exists))
+				return true;
+			foreach(lc, ((CreateStmt *) node)->tableElts)
+				check_table_element(lfirst(lc));
+			targets = ((CreateStmt *) node)->inhRelations;
+			break;
+		case T_ViewStmt:
+			return skip_create(((ViewStmt *) node)->view, false);
+		case T_CreateSeqStmt:
+			return skip_create(((CreateSeqStmt *) node)->sequence,
+								((CreateSeqStmt *) node)->if_not_exists);
+		case T_RenameStmt:
+			{
+				RenameStmt *rename = (RenameStmt *) node;
+				RangeVar   *rv = rename->relation;
+
+				CataloglessCheckTarget(NULL, rv);
+				if (rv && !rename->subname && TempResultLookup(rename->newname))
+				{
+					Oid			oid = RangeVarGetRelid(rv, NoLock, true);
+
+					if (OidIsValid(oid) && isTempNamespace(get_rel_namespace(oid)))
+						ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
+										errmsg("relation \"%s\" already exists", rename->newname)));
+				}
+				break;
+			}
+		case T_TruncateStmt:
+			targets = ((TruncateStmt *) node)->relations;
+			break;
+		case T_LockStmt:
+			targets = ((LockStmt *) node)->relations;
+			break;
+		case T_GrantStmt:
+			if (((GrantStmt *) node)->targtype == ACL_TARGET_OBJECT)
+				targets = ((GrantStmt *) node)->objects;
+			break;
+		case T_VacuumStmt:
+			foreach(lc, ((VacuumStmt *) node)->rels)
+				CataloglessCheckTarget(NULL, lfirst_node(VacuumRelation, lc)->relation);
+			break;
+		case T_DropStmt:
+			{
+				DropStmt   *drop = (DropStmt *) node;
+
+				foreach(lc, drop->objects)
+					check_object(drop->removeType, lfirst(lc));
+				break;
+			}
+		case T_CommentStmt:
+			check_object(((CommentStmt *) node)->objtype, ((CommentStmt *) node)->object);
+			break;
+		case T_SecLabelStmt:
+			check_object(((SecLabelStmt *) node)->objtype, ((SecLabelStmt *) node)->object);
+			break;
+		case T_CreateStatsStmt:
+			targets = ((CreateStatsStmt *) node)->relations;
+			break;
+		case T_AlterObjectDependsStmt:
+			CataloglessCheckTarget(NULL, ((AlterObjectDependsStmt *) node)->relation);
+			break;
+		case T_AlterTableStmt:
+			CataloglessCheckTarget(NULL, ((AlterTableStmt *) node)->relation);
+			foreach(lc, ((AlterTableStmt *) node)->cmds)
+				check_table_element(lfirst_node(AlterTableCmd, lc)->def);
+			break;
+		case T_IndexStmt:
+			{
+				IndexStmt  *index = (IndexStmt *) node;
+
+				CataloglessCheckTarget(NULL, index->relation);
+				if (index->idxname && TempResultLookup(index->idxname))
+				{
+					Oid			oid = RangeVarGetRelid(index->relation, NoLock, true);
+
+					if (OidIsValid(oid) && isTempNamespace(get_rel_namespace(oid)))
+						return skip_existing_result(index->idxname, index->if_not_exists);
+				}
+				break;
+			}
+		case T_CopyStmt:
+			CataloglessCheckTarget(NULL, ((CopyStmt *) node)->relation);
+			break;
+		case T_CreatePolicyStmt:
+			CataloglessCheckTarget(NULL, ((CreatePolicyStmt *) node)->table);
+			break;
+		case T_AlterPolicyStmt:
+			CataloglessCheckTarget(NULL, ((AlterPolicyStmt *) node)->table);
+			break;
+		case T_CreateTrigStmt:
+			CataloglessCheckTarget(NULL, ((CreateTrigStmt *) node)->relation);
+			break;
+		case T_RuleStmt:
+			CataloglessCheckTarget(NULL, ((RuleStmt *) node)->relation);
+			break;
+		case T_ClusterStmt:
+			CataloglessCheckTarget(NULL, ((ClusterStmt *) node)->relation);
+			break;
+		case T_ReindexStmt:
+			CataloglessCheckTarget(NULL, ((ReindexStmt *) node)->relation);
+			break;
+		case T_AlterObjectSchemaStmt:
+			CataloglessCheckTarget(NULL, ((AlterObjectSchemaStmt *) node)->relation);
+			break;
+		case T_AlterOwnerStmt:
+			CataloglessCheckTarget(NULL, ((AlterOwnerStmt *) node)->relation);
+			break;
+		case T_RefreshMatViewStmt:
+			CataloglessCheckTarget(NULL, ((RefreshMatViewStmt *) node)->relation);
+			break;
+		default:
+			break;
+	}
+	foreach(lc, targets)
+		if (IsA(lfirst(lc), RangeVar))
+			CataloglessCheckTarget(NULL, lfirst_node(RangeVar, lc));
+	return false;
+}
+
+/* DO and CALL execute transient SPI commands, not stored query trees. */
+static bool
+allows_queries(Node *node)
+{
+	return IsA(node, PrepareStmt) || IsA(node, ExecuteStmt) ||
+		IsA(node, ExplainStmt) || IsA(node, DeclareCursorStmt) ||
+		IsA(node, DoStmt) || IsA(node, CallStmt) ||
+		(IsA(node, CopyStmt) && ((CopyStmt *) node)->query != NULL &&
+		 !((CopyStmt *) node)->is_from) ||
+		(IsA(node, CreateTableAsStmt) && ((CreateTableAsStmt *) node)->objtype == OBJECT_TABLE);
+}
+
+void
+CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
+						  ProcessUtilityContext context, ParamListInfo params,
+						  QueryEnvironment *env, DestReceiver *dest, QueryCompletion *qc,
+						  ProcessUtility_hook_type call_utility)
+{
+	Node	   *node = stmt->utilityStmt;
+	bool		deny = catalogless_deny_references;
+	bool		force = catalogless_force_planner;
+	bool		explain_write = false;
+
+	/* Most backends never create a session ENR. Leave their DDL alone. */
+	if (!IsA(node, CreateTableAsStmt) && !IsA(node, ExplainStmt) &&
+		!TempResultHasEntries())
+	{
+		call_utility(stmt, text, readOnly, context, params, env, dest, qc);
+		return;
+	}
+
+	if (IsA(node, DiscardStmt))
+	{
+		DiscardMode target = ((DiscardStmt *) node)->target;
+
+		/*
+		 * Reject busy results before core touches the temp namespace or
+		 * dispatches DISCARD TEMP.  Our drops roll back with the command.
+		 */
+		if (target == DISCARD_TEMP)
+			TempResultDiscard();
+
+		call_utility(stmt, text, readOnly, context, params, env, dest, qc);
+
+		/*
+		 * DISCARD ALL closes portals first and deliberately leaves ordinary
+		 * QE temp namespaces alone.  Only discard our writer state there.
+		 */
+		if (target == DISCARD_ALL && TempResultHasEntries())
+		{
+			TempResultDiscard();
+			if (Gp_role == GP_ROLE_DISPATCH)
+				CdbDispatchCommand("SELECT pg_catalog.gp_catalogless_discard_internal()",
+								   DF_CANCEL_ON_ERROR | DF_NEED_TWO_PHASE | DF_WITH_SNAPSHOT, NULL);
+		}
+		return;
+	}
+
+	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, PrepareStmt) &&
+		is_append_target(((PrepareStmt *) node)->query))
+	{
+		prepare_append((PrepareStmt *) node, stmt, text, env);
+		return;
+	}
+
+	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, CreateTableAsStmt))
+	{
+		CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(node);
+		int32		vid = ctas->into->cataloglessId;
+		bool		catalogless;
+
+		if (vid)
+		{
+			/* SPI reads CTAS row counts only for a SELECT completion. */
+			run_write(castNode(Query, ctas->query), ctas->into->rel, NULL, vid,
+					  true, context != PROCESS_UTILITY_TOPLEVEL && dest != NULL &&
+					  (dest->mydest == DestSPI || dest->mydest == DestNone), text, params, env, qc);
+			return;
+		}
+		catalogless = catalogless_option(ctas);
+		if (skip_ctas(ctas, catalogless))
+			return;
+		if (catalogless)
+		{
+			run_write(castNode(Query, ctas->query), ctas->into->rel, ctas->into, 0,
+					  false, false, text, params, env, qc);
+			return;
+		}
+		/* catalogless=false is an ordinary CTAS; strip only that option. */
+		stmt = copyObject(stmt);
+		stmt->utilityStmt = (Node *) ctas;
+		node = (Node *) ctas;
+		readOnly = false;
+	}
+	if (Gp_role != GP_ROLE_EXECUTE && TempResultHasEntries() &&
+		!(IsA(node, DropStmt) && ((DropStmt *) node)->removeType == OBJECT_TABLE) &&
+		check_utility_targets(node))
+		return;
+	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, DropStmt) &&
+		((DropStmt *) node)->removeType == OBJECT_TABLE && TempResultHasEntries())
+	{
+		DropStmt   *drop = (DropStmt *) copyObject(node);
+		List	   *ids = TempResultResolveDrop(drop);
+		List	   *remaining = NIL;
+		StringInfoData command;
+
+		ListCell   *lc,
+				   *id;
+
+		initStringInfo(&command);
+		forboth(lc, drop->objects, id, ids)
+		{
+			RangeVar   *rv = makeRangeVarFromNameList(lfirst(lc));
+			int32		vid = lfirst_int(id);
+
+			if (!vid)
+				remaining = lappend(remaining, lfirst(lc));
+			else
+			{
+				appendStringInfo(&command, "%s pg_catalog.gp_catalogless_drop_internal(%s, %d)",
+								 command.len ? "," : "SELECT", quote_literal_cstr(rv->relname), vid);
+			}
+		}
+		if (command.len && Gp_role == GP_ROLE_DISPATCH)
+			CdbDispatchCommand(command.data, DF_CANCEL_ON_ERROR | DF_NEED_TWO_PHASE | DF_WITH_SNAPSHOT, NULL);
+		forboth(lc, drop->objects, id, ids)
+			if (lfirst_int(id))
+			TempResultRemove(makeRangeVarFromNameList(lfirst(lc))->relname, lfirst_int(id));
+		pfree(command.data);
+		if (remaining == NIL)
+		{
+			if (qc)
+				SetQueryCompletion(qc, CMDTAG_DROP_TABLE, 0);
+			return;
+		}
+		drop->objects = remaining;
+		stmt = copyObject(stmt);
+		stmt->utilityStmt = (Node *) drop;
+		readOnly = false;
+	}
+	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, ExplainStmt))
+	{
+		ExplainStmt *explain = (ExplainStmt *) node;
+		Query	   *query = castNode(Query, explain->query);
+		Query	   *source = NULL;
+
+		if (query->commandType == CMD_UTILITY && IsA(query->utilityStmt, CreateTableAsStmt))
+		{
+			CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(query->utilityStmt);
+			bool		append = ctas->into->cataloglessId != 0;
+			bool		catalogless = !append && catalogless_option(ctas);
+
+			if (!append && skip_ctas(ctas, catalogless))
+			{
+				if (ctas->objtype == OBJECT_TABLE)
+					explain_skipped_ctas(explain, dest);
+				return;
+			}
+			if (append || catalogless)
+				source = castNode(Query, ctas->query);
+			else
+			{
+				/* Pass the sanitized options on to EXPLAIN ANALYZE. */
+				stmt = copyObject(stmt);
+				node = stmt->utilityStmt;
+				explain = castNode(ExplainStmt, node);
+				castNode(Query, explain->query)->utilityStmt = (Node *) ctas;
+				readOnly = false;
+			}
+		}
+		else if (query->commandType == CMD_UTILITY && IsA(query->utilityStmt, ExecuteStmt))
+		{
+			ExecuteStmt *exec = (ExecuteStmt *) query->utilityStmt;
+			PreparedStatement *prepared = FetchPreparedStatement(exec->name, false);
+
+			/*
+			 * Let ExplainExecuteQuery bind parameters and revalidate the
+			 * CTAS.
+			 */
+			explain_write = prepared && prepared->plansource->raw_parse_tree &&
+				is_append_target(prepared->plansource->raw_parse_tree->stmt);
+		}
+		if (source || explain_write)
+		{
+			ListCell   *lc;
+
+			foreach(lc, explain->options)
+			{
+				DefElem    *option = lfirst_node(DefElem, lc);
+
+				if (strcmp(option->defname, "analyze") == 0 && defGetBoolean(option))
+					ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									errmsg("EXPLAIN ANALYZE is not supported for catalogless writes")));
+			}
+			explain_write = true;
+		}
+		if (source)
+		{
+			stmt = copyObject(stmt);
+			explain = (ExplainStmt *) stmt->utilityStmt;
+			source = copyObject(source);
+			source->parentStmtType = PARENTSTMTTYPE_NONE;
+			source->intoPolicy = NULL;
+			explain->query = (Node *) source;
+			readOnly = false;
+		}
+	}
+	PG_TRY();
+	{
+		catalogless_deny_references = deny || !allows_queries(node);
+		catalogless_force_planner = force || explain_write;
+		call_utility(stmt, text, readOnly, context, params, env, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		catalogless_deny_references = deny;
+		catalogless_force_planner = force;
+	}
+	PG_END_TRY();
+}
