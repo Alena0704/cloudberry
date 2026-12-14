@@ -25,8 +25,8 @@
  *	  sequence number, while each segment tracks its own byte offset.
  *	  Reader gangs stop at the corresponding local end marker.
  *
- *	  The lifetime is a single top-level transaction: everything is
- *	  dropped at commit/prepare/abort.
+ *	  A committed position survives transaction boundaries. Savepoints
+ *	  use the same representation to restore an earlier prefix.
  *
  * gpcontrib/catalogless/include/catalogless.h
  *
@@ -54,6 +54,15 @@ typedef struct TempResultStream TempResultStream;
 #define TEMPRESULT_MAX_ENTRIES 1024
 #define CATALOGLESS_FORMAT_VERSION 1
 
+/* The bytes of a published prefix are immutable. Undo only needs its end. */
+typedef struct TempResultState
+{
+	bool		existed;
+	int			nbatches;
+	int64		rowcount;
+	off_t		end;
+} TempResultState;
+
 /*
  * One entry per catalogless temp table, keyed by virtual id.
  * Dropped entries are hidden from name lookup until restored or released.
@@ -67,6 +76,8 @@ typedef struct TempResultEntry
 	Oid			owner;			/* creator; no catalog ACL exists */
 	TupleDesc	tupdesc;		/* result row descriptor */
 	GpPolicy   *policy;			/* distribution policy */
+	OnCommitAction oncommit;
+	TempResultState committed;
 	int64		rowcount;		/* QD: global row count; QE: local count */
 
 	int			nbatches;		/* published prefix, starting at batch zero */
@@ -93,8 +104,9 @@ extern void TempResultCheckOwner(const TempResultEntry *entry);
 extern TempResultEntry *TempResultLookupId(const char *name, int32 vid);
 extern TempResultEntry *TempResultResolve(const RangeVar *rv);
 extern TempResultEntry *TempResultRegister(const char *name, int32 vid,
-										   TupleDesc tupdesc, GpPolicy *policy);
+										   TupleDesc tupdesc, GpPolicy *policy, OnCommitAction oncommit);
 extern List *TempResultResolveDrop(DropStmt *stmt);
+extern void TempResultDiscard(void);
 extern void TempResultRemove(const char *name, int32 vid);
 
 /* Backing files: CataloglessWrite produces batches; CataloglessRead consumes them. */
@@ -131,7 +143,7 @@ extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeT
 extern void CataloglessExecutorStart(QueryDesc *, int);
 extern void CataloglessProcessUtility(PlannedStmt *, const char *, bool, ProcessUtilityContext,
 									  ParamListInfo, QueryEnvironment *, DestReceiver *, QueryCompletion *);
-extern CustomScan *CataloglessMakeWriter(Plan *, const char *, int32, int, bool, TupleDesc, GpPolicy *);
+extern CustomScan *CataloglessMakeWriter(Plan *, TempResultEntry *, bool);
 extern List *CataloglessPackDesc(TupleDesc desc);
 extern TupleDesc CataloglessUnpackDesc(List *data);
 extern List *CataloglessPackPolicy(GpPolicy *policy);

@@ -59,7 +59,7 @@ _PG_init(void)
 		ereport(ERROR, (errmsg("catalogless must be loaded through shared_preload_libraries"),
 						errhint("Add catalogless to shared_preload_libraries on the coordinator and every segment, then restart.")));
 	DefineCustomBoolVariable("catalogless.enable",
-							 "Enables creation of transaction-local catalogless temporary results.",
+							 "Enables creation of session-local catalogless temporary results.",
 							 NULL, &catalogless_enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	previous_post_parse = post_parse_analyze_hook;
 	post_parse_analyze_hook = catalogless_post_parse;

@@ -167,7 +167,7 @@ read_next(ScanState *ss)
 			tuple = palloc(len);
 			tuple->t_len = len;
 			TempResultRead(state->store, (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET,
-							 len - MINIMAL_TUPLE_DATA_OFFSET);
+						   len - MINIMAL_TUPLE_DATA_OFFSET);
 			ExecStoreMinimalTuple(tuple, input, true);
 			if (state->row_slot)
 			{
@@ -357,16 +357,17 @@ CataloglessSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTb
 }
 
 CustomScan *
-CataloglessMakeWriter(Plan *child, const char *name, int32 vid, int batch,
-					  bool append, TupleDesc desc, GpPolicy *policy)
+CataloglessMakeWriter(Plan *child, TempResultEntry *entry, bool append)
 {
 	CustomScan *scan = makeNode(CustomScan);
 
 	scan->methods = &write_methods;
 	scan->custom_plans = list_make1(child);
-	scan->custom_private = list_make5(makeString(pstrdup(name)), makeInteger(vid),
-									  makeInteger(batch), makeInteger(append), CataloglessPackDesc(desc));
-	scan->custom_private = lappend(scan->custom_private, CataloglessPackPolicy(policy));
+	scan->custom_private = list_make5(makeString(pstrdup(entry->name)),
+									  makeInteger(entry->vid), makeInteger(entry->nbatches),
+									  makeInteger(append), CataloglessPackDesc(entry->tupdesc));
+	scan->custom_private = lappend(scan->custom_private, CataloglessPackPolicy(entry->policy));
+	scan->custom_private = lappend(scan->custom_private, makeInteger(entry->oncommit));
 	scan->scan.plan.flow = copyObject(child->flow);
 	return scan;
 }
@@ -406,7 +407,9 @@ write_exec(CustomScanState *css)
 		state->entry = TempResultLookupId(strVal(linitial(data)), intVal(lsecond(data)));
 	else
 		state->entry = TempResultRegister(strVal(linitial(data)), intVal(lsecond(data)),
-										  CataloglessUnpackDesc(list_nth(data, 4)), CataloglessUnpackPolicy(list_nth(data, 5)));
+										  CataloglessUnpackDesc(list_nth(data, 4)),
+										  CataloglessUnpackPolicy(list_nth(data, 5)),
+										  (OnCommitAction) intVal(list_nth(data, 6)));
 	TempResultBeginWrite(state->entry);
 	state->store = TempResultCreateWriter(state->entry, intVal(lthird(data)));
 	if (child == NULL || child->ExecProcNode == NULL)
@@ -426,7 +429,7 @@ write_exec(CustomScanState *css)
 		len = tuple->t_len - MINIMAL_TUPLE_OFFSET;
 		TempResultWrite(state->store, &len, sizeof(len));
 		TempResultWrite(state->store, (char *) tuple->t_data + MINIMAL_TUPLE_OFFSET + MINIMAL_TUPLE_DATA_OFFSET,
-					 len - MINIMAL_TUPLE_DATA_OFFSET);
+						len - MINIMAL_TUPLE_DATA_OFFSET);
 		heap_freetuple(tuple);
 		count++;
 	}

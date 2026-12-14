@@ -145,7 +145,7 @@ BEGIN
   EXCEPTION WHEN undefined_table THEN NULL;
   END;
 END $$;
--- Persisted expressions must never retain transaction-local identities.
+-- Persisted expressions must never retain session-local identities.
 CREATE TABLE public.cl_guard(id int) DISTRIBUTED BY (id);
 INSERT INTO public.cl_guard VALUES (91);
 CREATE TEMP TABLE cl_guard WITH (catalogless) AS SELECT 7 AS id DISTRIBUTED BY (id);
