@@ -2572,6 +2572,12 @@ FileTruncate(File file, int64 offset, uint32 wait_event_info)
 	returnCode = pg_ftruncate(VfdCache[file].fd, offset);
 	pgstat_report_wait_end();
 
+	/* FileWrite charges workfiles before writing. Undo that charge even
+	 * when a failed write left the VFD size at the truncation point. */
+	if (returnCode == 0 && (VfdCache[file].fdstate & FD_WORKFILE) &&
+		offset <= VfdCache[file].fileSize)
+		UpdateWorkFileSize(file, offset);
+
 	if (returnCode == 0 && VfdCache[file].fileSize > offset)
 	{
 		/* adjust our state for truncation of a temp file */
