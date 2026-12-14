@@ -150,6 +150,9 @@ typedef struct IntoClause
 	/* materialized view's SELECT query */
 	Node	   *viewQuery pg_node_attr(query_jumble_ignore);
 	bool		skipData;		/* true for WITH NO DATA */
+	int32		cataloglessId;	/* destination on writer QEs, zero for ordinary CTAS */
+	int32		cataloglessBatches; /* expected prefix before appending */
+	bool		cataloglessAppend; /* INSERT rather than initial CTAS */
 	Node       *distributedBy;  /* GPDB: columns to distribute the data on. */
 	bool		ivm;			/* true for WITH IVM */
 	Oid 		matviewOid;		/* matview oid */
