@@ -1,0 +1,451 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "postgres.h"
+#include "catalogless.h"
+#include "access/heaptoast.h"
+#include "cdb/cdbpathlocus.h"
+#include "cdb/cdbvars.h"
+#include "executor/executor.h"
+#include "funcapi.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/planmain.h"
+#include "optimizer/restrictinfo.h"
+#include "parser/parsetree.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "storage/buffile.h"
+
+/* Reader payload: name, virtual id, batch count. Writer adds descriptor/policy. */
+typedef struct CataloglessState
+{
+	CustomScanState css;
+	BufFile    *store;
+	TempResultEntry *entry;
+	TupleTableSlot *row_slot;
+	int			batch;
+	bool		finished;
+} CataloglessState;
+
+static void read_begin(CustomScanState *, EState *, int);
+static TupleTableSlot *read_exec(CustomScanState *);
+static void read_end(CustomScanState *);
+static void read_rescan(CustomScanState *);
+static void write_begin(CustomScanState *, EState *, int);
+static TupleTableSlot *write_exec(CustomScanState *);
+static void write_end(CustomScanState *);
+static void write_rescan(CustomScanState *);
+static Node *read_state(CustomScan *);
+static Node *write_state(CustomScan *);
+static Plan *read_plan(PlannerInfo *, RelOptInfo *, CustomPath *, List *, List *, List *);
+static const CustomScanMethods read_methods = {CATALOGLESS_READ_NODE, read_state};
+static const CustomScanMethods write_methods = {CATALOGLESS_WRITE_NODE, write_state};
+static const CustomPathMethods read_path_methods = {.CustomName = CATALOGLESS_READ_NODE,.PlanCustomPath = read_plan};
+static const CustomExecMethods read_exec_methods = {
+	.CustomName = CATALOGLESS_READ_NODE,.BeginCustomScan = read_begin,
+	.ExecCustomScan = read_exec,.EndCustomScan = read_end,.ReScanCustomScan = read_rescan
+};
+static const CustomExecMethods write_exec_methods = {
+	.CustomName = CATALOGLESS_WRITE_NODE,.BeginCustomScan = write_begin,
+	.ExecCustomScan = write_exec,.EndCustomScan = write_end,.ReScanCustomScan = write_rescan
+};
+
+void
+CataloglessRegisterScanMethods(void)
+{
+	RegisterCustomScanMethods(&read_methods);
+	RegisterCustomScanMethods(&write_methods);
+}
+
+static Node *
+read_state(CustomScan *plan)
+{
+	CataloglessState *state = palloc0(sizeof(*state));
+
+	NodeSetTag(state, T_CustomScanState);
+	state->css.methods = &read_exec_methods;
+	state->css.slotOps = intVal(lfourth(plan->custom_private)) ?
+		&TTSOpsVirtual : &TTSOpsMinimalTuple;
+	return (Node *) state;
+}
+
+static Node *
+write_state(CustomScan *plan)
+{
+	CataloglessState *state = palloc0(sizeof(*state));
+
+	NodeSetTag(state, T_CustomScanState);
+	state->css.methods = &write_exec_methods;
+	return (Node *) state;
+}
+
+static void
+read_cleanup(void *arg)
+{
+	CataloglessState *state = arg;
+
+	if (state->store)
+	{
+		TempResultCloseReader(state->store);
+		state->store = NULL;
+	}
+}
+
+static void
+read_begin(CustomScanState *css, EState *estate, int eflags)
+{
+	CustomScan *plan = (CustomScan *) css->ss.ps.plan;
+	CataloglessState *state = (CataloglessState *) css;
+	MemoryContextCallback *callback = MemoryContextAlloc(estate->es_query_cxt, sizeof(*callback));
+
+	if (intVal(lfourth(plan->custom_private)))
+	{
+		TupleDesc	scan_desc = css->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
+		TupleDesc	row_desc = CreateTemplateTupleDesc(scan_desc->natts - 1);
+		int			i;
+
+		for (i = 1; i <= row_desc->natts; i++)
+			TupleDescCopyEntry(row_desc, i, scan_desc, i);
+		state->row_slot = ExecInitExtraTupleSlot(estate, BlessTupleDesc(row_desc),
+												 &TTSOpsMinimalTuple);
+	}
+	if (Gp_role != GP_ROLE_EXECUTE)
+		TempResultLookupId(strVal(linitial(plan->custom_private)), intVal(lsecond(plan->custom_private)));
+	callback->func = read_cleanup;
+	callback->arg = css;
+	MemoryContextRegisterResetCallback(estate->es_query_cxt, callback);
+}
+
+static TupleTableSlot *
+read_next(ScanState *ss)
+{
+	CataloglessState *state = (CataloglessState *) ss;
+	CustomScan *plan = (CustomScan *) ss->ps.plan;
+	int			vid = intVal(lsecond(plan->custom_private));
+	int			nbatches = intVal(lthird(plan->custom_private));
+	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
+	TupleTableSlot *input = state->row_slot ? state->row_slot : slot;
+
+	Assert(ScanDirectionIsForward(ss->ps.state->es_direction));
+	while (state->batch < nbatches)
+	{
+		uint32		len;
+
+		if (!state->store)
+		{
+			uint32		version;
+
+			state->store = TempResultOpenReader(vid);
+			BufFileReadExact(state->store, &version, sizeof(version));
+			if (version != CATALOGLESS_FORMAT_VERSION)
+				elog(ERROR, "invalid catalogless workfile version");
+		}
+		BufFileReadExact(state->store, &len, sizeof(len));
+		if (len)
+		{
+			MinimalTuple tuple;
+
+			if (len < SizeofMinimalTupleHeader || !AllocSizeIsValid(len))
+				elog(ERROR, "invalid catalogless tuple length %u", len);
+			tuple = palloc(len);
+			tuple->t_len = len;
+			BufFileReadExact(state->store, (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET,
+							 len - MINIMAL_TUPLE_DATA_OFFSET);
+			ExecStoreMinimalTuple(tuple, input, true);
+			if (state->row_slot)
+			{
+				int			natts = input->tts_tupleDescriptor->natts;
+				MemoryContext oldcontext;
+
+				ExecClearTuple(slot);
+				slot_getallattrs(input);
+				memcpy(slot->tts_values, input->tts_values, natts * sizeof(Datum));
+				memcpy(slot->tts_isnull, input->tts_isnull, natts * sizeof(bool));
+				oldcontext = MemoryContextSwitchTo(ss->ps.ps_ExprContext->ecxt_per_tuple_memory);
+				slot->tts_values[natts] = ExecFetchSlotHeapTupleDatum(input);
+				MemoryContextSwitchTo(oldcontext);
+				slot->tts_isnull[natts] = false;
+				ExecStoreVirtualTuple(slot);
+			}
+			return slot;
+		}
+		state->batch++;
+	}
+	return ExecClearTuple(slot);
+}
+
+static bool
+read_recheck(ScanState *ss, TupleTableSlot *slot)
+{
+	return true;
+}
+
+static TupleTableSlot *
+read_exec(CustomScanState *css)
+{
+	return ExecScan(&css->ss, read_next, read_recheck);
+}
+
+static void
+read_end(CustomScanState *css)
+{
+	read_cleanup(css);
+}
+
+static void
+read_rescan(CustomScanState *css)
+{
+	CataloglessState *state = (CataloglessState *) css;
+
+	read_cleanup(state);
+	state->batch = 0;
+	ExecScanReScan(&css->ss);
+}
+
+static Plan *
+read_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
+		  List *tlist, List *clauses, List *children)
+{
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	TempResultEntry *entry = CataloglessRTEEntry(rte);
+	CustomScan *scan = makeNode(CustomScan);
+	List	   *quals = extract_actual_clauses(clauses, false);
+	List	   *vars = pull_var_clause((Node *) list_make3(tlist, quals, rel->reltarget->exprs),
+									   PVC_RECURSE_AGGREGATES | PVC_RECURSE_PLACEHOLDERS);
+	ListCell   *lc;
+	Var		   *whole_row = NULL;
+	int			i;
+
+	foreach(lc, vars)
+	{
+		Var		   *var = lfirst(lc);
+
+		if (IsA(var, Var) && var->varno == rel->relid && var->varattno == 0)
+			whole_row = var;
+	}
+	scan->methods = &read_methods;
+	scan->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+	scan->scan.plan.targetlist = tlist;
+	scan->scan.plan.qual = quals;
+	scan->custom_private = list_make4(makeString(pstrdup(entry->name)),
+									  makeInteger(entry->vid), makeInteger(entry->nbatches), makeInteger(whole_row != NULL));
+	/* scanrelid zero prevents ExecCustomScan from opening a catalog relation. */
+	for (i = 0; i < entry->tupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(entry->tupdesc, i);
+
+		scan->custom_scan_tlist = lappend(scan->custom_scan_tlist,
+										  makeTargetEntry((Expr *) makeVar(rel->relid, i + 1, att->atttypid,
+																		   att->atttypmod, att->attcollation, 0), i + 1,
+														  pstrdup(NameStr(att->attname)), false));
+	}
+	if (whole_row)
+		scan->custom_scan_tlist = lappend(scan->custom_scan_tlist,
+										  makeTargetEntry((Expr *) copyObject(whole_row), i + 1, NULL, false));
+	list_free(vars);
+	return (Plan *) scan;
+}
+
+void
+CataloglessSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
+{
+	TempResultEntry *entry;
+	CustomPath *path;
+	GpPolicy   *policy;
+
+	if (catalogless_prev_pathlist)
+		catalogless_prev_pathlist(root, rel, rti, rte);
+	if (!CataloglessIsRTE(rte, NULL))
+		return;
+	entry = CataloglessRTEEntry(rte);
+	policy = entry->policy;
+
+	/*
+	 * The marker is an RTE_FUNCTION, whose ordinary path assumes local
+	 * execution. Move correlated restrictions above the Motion, as core does
+	 * for distributed relations, before it applies bring_to_outer_query().
+	 */
+	if (!GpPolicyIsEntry(policy))
+	{
+		List	   *local = NIL;
+		ListCell   *lc;
+
+		foreach(lc, rel->baserestrictinfo)
+		{
+			RestrictInfo *restriction = lfirst_node(RestrictInfo, lc);
+
+			if (restriction->contain_outer_query_references)
+			{
+				List	   *vars = pull_var_clause((Node *) restriction->clause,
+												   PVC_RECURSE_AGGREGATES | PVC_RECURSE_PLACEHOLDERS);
+
+				add_vars_to_targetlist_x(root, vars, rel->relids, true);
+				list_free(vars);
+				rel->upperrestrictinfo = lappend(rel->upperrestrictinfo, restriction);
+			}
+			else
+				local = lappend(local, restriction);
+		}
+		rel->baserestrictinfo = local;
+	}
+	rel->tuples = Max((double) entry->rowcount, 1.0);
+	set_baserel_size_estimates(root, rel);
+	path = makeNode(CustomPath);
+	path->path.pathtype = T_CustomScan;
+	path->path.parent = rel;
+	path->path.pathtarget = rel->reltarget;
+	path->path.param_info = get_baserel_parampathinfo(root, rel, rel->lateral_relids);
+	path->path.rows = path->path.param_info ? path->path.param_info->ppi_rows : rel->rows;
+	path->path.startup_cost = rel->baserestrictcost.startup;
+	path->path.total_cost = path->path.startup_cost +
+		(cpu_tuple_cost + rel->baserestrictcost.per_tuple) * rel->tuples;
+	path->path.rescannable = true;
+	path->path.sameslice_relids = rel->relids;
+	if (GpPolicyIsReplicated(policy))
+		CdbPathLocus_MakeSegmentGeneral(&path->path.locus, policy->numsegments);
+	else if (GpPolicyIsEntry(policy))
+		CdbPathLocus_MakeEntry(&path->path.locus);
+	else if (policy->nattrs == 0)
+		CdbPathLocus_MakeStrewn(&path->path.locus, policy->numsegments, 0);
+	else
+	{
+		List	   *exprs = NIL,
+				   *families = NIL,
+				   *refs = NIL;
+		int			i;
+
+		for (i = 0; i < policy->nattrs; i++)
+		{
+			int			attno = policy->attrs[i];
+			Form_pg_attribute att = TupleDescAttr(entry->tupdesc, attno - 1);
+
+			exprs = lappend(exprs, makeVar(rti, attno, att->atttypid, att->atttypmod, att->attcollation, 0));
+			families = lappend_oid(families, get_opclass_family(policy->opclasses[i]));
+			refs = lappend_int(refs, 0);
+		}
+		path->path.locus = cdbpathlocus_from_exprs(root, rel, exprs, families, refs, policy->numsegments, 0);
+	}
+	if (GpPolicyIsPartitioned(policy))
+	{
+		path->path.rows /= policy->numsegments;
+		path->path.total_cost /= policy->numsegments;
+	}
+	path->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+	path->methods = &read_path_methods;
+	rel->pathlist = NIL;
+	rel->partial_pathlist = NIL;
+	add_path(rel, (Path *) path, root);
+}
+
+CustomScan *
+CataloglessMakeWriter(Plan *child, const char *name, int32 vid, int batch,
+					  bool append, TupleDesc desc, GpPolicy *policy)
+{
+	CustomScan *scan = makeNode(CustomScan);
+
+	scan->methods = &write_methods;
+	scan->custom_plans = list_make1(child);
+	scan->custom_private = list_make5(makeString(pstrdup(name)), makeInteger(vid),
+									  makeInteger(batch), makeInteger(append), CataloglessPackDesc(desc));
+	scan->custom_private = lappend(scan->custom_private, CataloglessPackPolicy(policy));
+	scan->scan.plan.flow = copyObject(child->flow);
+	return scan;
+}
+
+static void
+write_begin(CustomScanState *css, EState *estate, int eflags)
+{
+	CustomScan *plan = (CustomScan *) css->ss.ps.plan;
+	PlanState  *child = ExecInitNode(linitial(plan->custom_plans), estate, eflags);
+
+	css->custom_ps = list_make1(child);
+}
+
+static TupleTableSlot *
+write_exec(CustomScanState *css)
+{
+	CataloglessState *state = (CataloglessState *) css;
+	CustomScan *plan = (CustomScan *) css->ss.ps.plan;
+	List	   *data = plan->custom_private;
+	PlanState  *child = linitial(css->custom_ps);
+	TupleTableSlot *slot;
+	uint64		count = 0;
+
+	if (state->finished)
+		return NULL;
+	if (Gp_role == GP_ROLE_DISPATCH)
+		elog(ERROR, "catalogless writer unexpectedly executed on coordinator");
+	if (Gp_role == GP_ROLE_UTILITY)
+	{
+		/* The utility backend registered its initial, unpublished entry. */
+		state->entry = TempResultLookup(strVal(linitial(data)));
+		if (!state->entry || state->entry->vid != intVal(lsecond(data)))
+			elog(ERROR, "catalogless writer target identity changed");
+		TempResultCheckOwner(state->entry);
+	}
+	else if (intVal(lfourth(data)))
+		state->entry = TempResultLookupId(strVal(linitial(data)), intVal(lsecond(data)));
+	else
+		state->entry = TempResultRegister(strVal(linitial(data)), intVal(lsecond(data)),
+										  CataloglessUnpackDesc(list_nth(data, 4)), CataloglessUnpackPolicy(list_nth(data, 5)));
+	TempResultBeginWrite(state->entry);
+	state->store = TempResultCreateWriter(state->entry, intVal(lthird(data)));
+	if (child == NULL || child->ExecProcNode == NULL)
+		elog(ERROR, "catalogless writer has no initialized input plan");
+	for (;;)
+	{
+		HeapTuple	tuple;
+		uint32		len;
+
+		slot = ExecProcNode(child);
+		if (TupIsNull(slot))
+			break;
+		CHECK_FOR_INTERRUPTS();
+		slot_getallattrs(slot);
+		tuple = toast_build_flattened_tuple(state->entry->tupdesc, slot->tts_values, slot->tts_isnull);
+		/* Write a MinimalTuple without allocating a second copy of the row. */
+		len = tuple->t_len - MINIMAL_TUPLE_OFFSET;
+		BufFileWrite(state->store, &len, sizeof(len));
+		BufFileWrite(state->store, (char *) tuple->t_data + MINIMAL_TUPLE_OFFSET + MINIMAL_TUPLE_DATA_OFFSET,
+					 len - MINIMAL_TUPLE_DATA_OFFSET);
+		heap_freetuple(tuple);
+		count++;
+	}
+	TempResultFinishWriter(state->entry);
+	state->store = NULL;
+	TempResultPublish(state->entry);
+	state->entry->rowcount += count;
+	css->ss.ps.state->es_processed += count;
+	state->finished = true;
+	return NULL;
+}
+
+static void
+write_end(CustomScanState *css)
+{
+	ExecEndNode(linitial(css->custom_ps));
+}
+
+static void
+write_rescan(CustomScanState *css)
+{
+	elog(ERROR, "catalogless writer cannot be rescanned");
+}
