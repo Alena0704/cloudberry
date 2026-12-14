@@ -250,6 +250,65 @@ call_utility(PlannedStmt *stmt, const char *text, bool readOnly,
 		standard_ProcessUtility(stmt, text, readOnly, context, params, env, dest, qc);
 }
 
+static int32
+append_id(CreateTableAsStmt *ctas)
+{
+	DefElem    *opt;
+	Const	   *id;
+
+	if (ctas->objtype != OBJECT_TABLE || list_length(ctas->into->options) != 1)
+		return 0;
+	opt = linitial_node(DefElem, ctas->into->options);
+	if (strcmp(opt->defname, CATALOGLESS_APPEND_OPTION) != 0 ||
+		!opt->arg || !IsA(opt->arg, Const))
+		return 0;
+	id = (Const *) opt->arg;
+	Assert(id->consttype == INT4OID && !id->constisnull);
+	return DatumGetInt32(id->constvalue);
+}
+
+static bool
+is_append_target(Node *node)
+{
+	return node && IsA(node, InsertStmt) &&
+		TempResultResolve(((InsertStmt *) node)->relation) != NULL;
+}
+
+/* SQL PREPARE rejects utility queries. Preserve the raw INSERT for reanalysis. */
+static void
+prepare_append(PrepareStmt *prepare, PlannedStmt *stmt, const char *text)
+{
+	RawStmt    *raw = makeNode(RawStmt);
+	CachedPlanSource *source;
+	Query	   *query;
+	ParseState *pstate = make_parsestate(NULL);
+	int			nargs = list_length(prepare->argtypes);
+	Oid		   *types = nargs ? palloc_array(Oid, nargs) : NULL;
+	ListCell   *lc;
+	int			i = 0;
+
+	if (!prepare->name[0])
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PSTATEMENT_DEFINITION),
+						errmsg("invalid statement name: must not be empty")));
+	raw->stmt = copyObject(prepare->query);
+	raw->stmt_location = stmt->stmt_location;
+	raw->stmt_len = stmt->stmt_len;
+	source = CreateCachedPlan(raw, text, CMDTAG_INSERT);
+	pstate->p_sourcetext = text;
+
+	foreach(lc, prepare->argtypes)
+		types[i++] = typenameTypeId(pstate, lfirst_node(TypeName, lc));
+	free_parsestate(pstate);
+	query = parse_analyze_varparams(raw, text, &types, &nargs, NULL);
+	for (i = 0; i < nargs; i++)
+		if (!OidIsValid(types[i]) || types[i] == UNKNOWNOID)
+			ereport(ERROR, (errcode(ERRCODE_INDETERMINATE_DATATYPE),
+							errmsg("could not determine data type of parameter $%d", i + 1)));
+	CompleteCachedPlan(source, QueryRewrite(query), NULL, T_InsertStmt,
+					   types, nargs, NULL, NULL, CURSOR_OPT_PARALLEL_OK, true);
+	StorePreparedStatement(prepare->name, source, true);
+}
+
 /* Never let catalog DDL fall through to a shadowed permanent relation. */
 static void
 check_target(RangeVar *rv)
@@ -257,7 +316,7 @@ check_target(RangeVar *rv)
 	if (rv && TempResultResolve(rv))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("\"%s\" is a catalogless temp table", rv->relname),
-						errdetail("Catalogless temp tables support SELECT and DROP TABLE.")));
+						errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.")));
 }
 
 static void
@@ -478,10 +537,27 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 	bool		force = catalogless_force_planner;
 	bool		explain_write = false;
 
+	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, PrepareStmt) &&
+		is_append_target(((PrepareStmt *) node)->query))
+	{
+		prepare_append((PrepareStmt *) node, stmt, text);
+		return;
+	}
+
 	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, CreateTableAsStmt))
 	{
 		CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(node);
 
+		int32		vid = append_id(ctas);
+
+		if (vid)
+		{
+			/* SPI reads CTAS row counts only for a SELECT completion. */
+			run_write(castNode(Query, ctas->query), ctas->into->rel, NULL, vid,
+					  true, context != PROCESS_UTILITY_TOPLEVEL &&
+					  (dest->mydest == DestSPI || dest->mydest == DestNone), text, params, env, qc);
+			return;
+		}
 		if (catalogless_option(ctas))
 		{
 			if (ctas->if_not_exists && TempResultLookup(ctas->into->rel->relname))
@@ -555,10 +631,22 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		{
 			CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(query->utilityStmt);
 
-			if (catalogless_option(ctas))
+			if (append_id(ctas) || catalogless_option(ctas))
 				source = castNode(Query, ctas->query);
 		}
-		if (source)
+		else if (query->commandType == CMD_UTILITY && IsA(query->utilityStmt, ExecuteStmt))
+		{
+			ExecuteStmt *exec = (ExecuteStmt *) query->utilityStmt;
+			PreparedStatement *prepared = FetchPreparedStatement(exec->name, false);
+
+			/*
+			 * Let ExplainExecuteQuery bind parameters and revalidate the
+			 * CTAS.
+			 */
+			explain_write = prepared && prepared->plansource->raw_parse_tree &&
+				is_append_target(prepared->plansource->raw_parse_tree->stmt);
+		}
+		if (source || explain_write)
 		{
 			ListCell   *lc;
 

@@ -287,9 +287,11 @@ CataloglessTransformStmt(ParseState *pstate, Node *node)
 	entry = target ? TempResultResolve(target) : NULL;
 	if (entry)
 	{
+		if (IsA(node, InsertStmt))
+			return CataloglessTransformInsert(pstate, copyObject((InsertStmt *) node), entry);
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("\"%s\" is a catalogless temp table", target->relname),
-						errdetail("Catalogless temp tables support SELECT and DROP TABLE."),
+						errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE."),
 						parser_errposition(pstate, target->location)));
 	}
 	if (!from && !IsA(node, MergeStmt))
