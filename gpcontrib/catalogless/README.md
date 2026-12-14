@@ -30,9 +30,15 @@ databases. Version 1.1 adds the writer function used by `DISCARD ALL`.
 ## Lifetime
 
 A superuser can enable creation with `SET catalogless.enable = on`. Disabling
-creation leaves existing results accessible. As with ordinary temporary
-tables, the default is now **ON COMMIT PRESERVE ROWS**. To retain the earlier
-transaction lifetime, specify **ON COMMIT DROP** explicitly.
+creation leaves existing results accessible. A CTAS with `WITH (catalogless)`
+requires the installed extension, the creation switch and permission to
+create temporary tables, even under `EXPLAIN` or `IF NOT EXISTS`. These
+checks run before the extension looks for a conflicting name or initializes
+the temporary schema. Ordinary CTAS and `WITH (catalogless=false)` still
+follow the normal creation rules.
+
+As with ordinary temporary tables, the default is **ON COMMIT PRESERVE ROWS**.
+To limit the lifetime to one transaction, specify **ON COMMIT DROP**.
 
 ```sql
 SET catalogless.enable = on;
