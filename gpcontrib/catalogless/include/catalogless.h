@@ -47,14 +47,9 @@
 #include "parser/analyze.h"
 #include "parser/parse_relation.h"
 
-#include "storage/buffile.h"
-#include "utils/resowner.h"
+#include "storage/fd.h"
 
-typedef struct TempResultEnd
-{
-	int			fileno;
-	off_t		offset;
-} TempResultEnd;
+typedef struct TempResultStream TempResultStream;
 
 #define TEMPRESULT_MAX_ENTRIES 1024
 #define CATALOGLESS_FORMAT_VERSION 1
@@ -76,13 +71,11 @@ typedef struct TempResultEntry
 
 	int			nbatches;		/* published prefix, starting at batch zero */
 	bool		dropped;		/* hidden until commit, restorable on abort */
-	TempResultEnd end;
-	BufFile    *writer;
-	ResourceOwner writer_owner;	/* owns only this writer's files */
-	bool		suspended;
+	off_t		end;			/* local byte offset after the last marker */
+	File		writer;			/* inter-transaction VFD, owned by a writer QE */
+	int32		writer_session; /* original session, even during gang reset */
+	bool		mapped;			/* path available to reader QEs */
 	bool		broken;
-	MemoryContext writer_context;	/* also owns partially initialized writers */
-	struct workfile_set *work_set;	/* one pinned set for the whole table */
 	bool		writing;		/* reject recursive writes/drop while a
 								 * receiver runs */
 	uint32		active_readers; /* QD/utility: executor references, including
@@ -93,6 +86,7 @@ typedef struct TempResultEntry
 extern bool catalogless_enabled;
 
 /* registry */
+extern void TempResultEnsureHash(void);
 extern bool TempResultHasEntries(void);
 extern TempResultEntry *TempResultLookup(const char *name);
 extern void TempResultCheckOwner(const TempResultEntry *entry);
@@ -106,10 +100,16 @@ extern void TempResultRemove(const char *name, int32 vid);
 /* Backing files: CataloglessWrite produces batches; CataloglessRead consumes them. */
 extern void TempResultBeginWrite(TempResultEntry *entry);
 extern void TempResultPublish(TempResultEntry *entry);
-extern BufFile *TempResultCreateWriter(TempResultEntry *entry, int batch);
-extern void TempResultFinishWriter(TempResultEntry *entry);
-extern BufFile *TempResultOpenReader(int32 vid);
-extern void TempResultCloseReader(BufFile *store);
+extern void TempResultStorageInit(void);
+extern TempResultStream *TempResultCreateWriter(TempResultEntry *entry, int batch);
+extern void TempResultWrite(TempResultStream *stream, const void *data, size_t size);
+extern void TempResultFinishWriter(TempResultEntry *entry, TempResultStream *stream);
+extern void TempResultTruncate(TempResultEntry *entry, off_t end);
+extern void TempResultCloseWriter(TempResultEntry *entry);
+extern TempResultStream *TempResultOpenReader(int32 vid);
+extern void TempResultRead(TempResultStream *stream, void *data, size_t size);
+extern void TempResultCloseReader(TempResultStream *stream);
+extern void TempResultCloseReaders(void);
 
 /* The extension owns every catalogless plan and utility payload. */
 #define CATALOGLESS_APPEND_OPTION "catalogless_append"

@@ -13,7 +13,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- All appends use one suspended workfile on each participating segment.
+-- All appends use one inter-transaction workfile on each participating segment.
 SET optimizer = off;
 SET catalogless.enable = on;
 CREATE FUNCTION clw_entries() RETURNS SETOF record

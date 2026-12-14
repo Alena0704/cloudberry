@@ -63,6 +63,7 @@ _PG_init(void)
 							 NULL, &catalogless_enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	previous_post_parse = post_parse_analyze_hook;
 	post_parse_analyze_hook = catalogless_post_parse;
+	TempResultStorageInit();
 	CataloglessRegisterScanMethods();
 	catalogless_prev_utility = ProcessUtility_hook;
 	ProcessUtility_hook = CataloglessProcessUtility;

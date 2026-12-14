@@ -38,19 +38,16 @@
 #include "catalogless.h"
 #include "cdb/cdbvars.h"
 #include "commands/dbcommands.h"
-#include "executor/nodeShareInputScan.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "nodes/plannodes.h"
-#include "storage/buffile.h"
+#include "storage/ipc.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/plancache.h"
-#include "utils/resowner.h"
-#include <fcntl.h>
 
 /*
  * GUC: defined here, registered in _PG_init.  Superuser-only kill-switch
@@ -93,10 +90,9 @@ typedef struct TempResultUndo
 	bool		existed;
 	int			nbatches;
 	int64		rowcount;
-	TempResultEnd end;
+	off_t		end;
 } TempResultUndo;
 
-static List *tempResultOpenReaders = NIL;
 static List *tempResultUndo = NIL;
 static void TempResultSubXactCallback(SubXactEvent event,
 									  SubTransactionId mySubid, SubTransactionId parentSubid, void *arg);
@@ -104,13 +100,12 @@ static void TempResultRemember(TempResultEntry *entry, bool existed);
 static TempResultEntry *TempResultFindId(int32 vid);
 
 static void TempResultXactCallback(XactEvent event, void *arg);
-static void TempResultEnsureHash(void);
 static void TempResultReleaseEntry(TempResultEntry *entry);
-static char *store_name(int32 vid);
+static void TempResultExit(int code, Datum arg);
 void		TempResultCheckCanDrop(const TempResultEntry *entry);
 static void TempResultReleaseQueryRef(void *arg);
 
-static void
+void
 TempResultEnsureHash(void)
 {
 	if (tempResultHash == NULL)
@@ -139,6 +134,7 @@ TempResultEnsureHash(void)
 
 	if (!tempResultXactCbRegistered)
 	{
+		before_shmem_exit(TempResultExit, 0);
 		RegisterXactCallback(TempResultXactCallback, NULL);
 		RegisterSubXactCallback(TempResultSubXactCallback, NULL);
 		tempResultXactCbRegistered = true;
@@ -389,16 +385,11 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	entry->policy = policy_copy;
 	entry->rowcount = 0;
 	entry->nbatches = 0;
-	entry->end = (TempResultEnd)
-	{
-		0, 0
-	};
-	entry->suspended = false;
+	entry->end = 0;
+	entry->writer = 0;
+	entry->writer_session = 0;
+	entry->mapped = false;
 	entry->broken = false;
-	entry->writer = NULL;
-	entry->writer_owner = NULL;
-	entry->writer_context = NULL;
-	entry->work_set = NULL;
 	entry->writing = false;
 	entry->active_readers = 0;
 	entry->dropped = false;
@@ -497,70 +488,16 @@ TempResultResolveDrop(DropStmt *stmt)
 	return ids;
 }
 
-/*
- * Truncate before suspend so a failed flush is never retried during
- * rollback. Never reuse a partially closed handle after an I/O failure.
- * The writer resource owner tracks any remaining VFDs.
- */
+/* Remove the shared paths before the VFD layer closes interXact files. */
 static void
-TempResultTruncate(TempResultEntry *entry, TempResultEnd end)
+TempResultExit(int code, Datum arg)
 {
-	MemoryContext old = CurrentMemoryContext;
-	int			save_interrupts = InterruptHoldoffCount;
-	int			save_cancel = QueryCancelHoldoffCount;
+	HASH_SEQ_STATUS status;
+	TempResultEntry *entry;
 
-	if (!entry->writer || entry->broken)
-		return;
-	PG_TRY();
-	{
-		BufFileTruncateFileSet(entry->writer, end.fileno, end.offset);
-		if (!entry->suspended)
-			BufFileSuspend(entry->writer);
-		entry->suspended = true;
-		entry->end = end;
-	}
-	PG_CATCH();
-	{
-		/* ERROR clears both counters, even inside AbortSubTransaction. */
-		InterruptHoldoffCount = save_interrupts;
-		QueryCancelHoldoffCount = save_cancel;
-		MemoryContextSwitchTo(old);
-		entry->broken = true;
-		FlushErrorState();
-		ereport(WARNING, (errmsg("could not restore catalogless workfile for table \"%s\"", entry->name)));
-	}
-	PG_END_TRY();
-}
-
-/*
- * A failed multi-component truncate may already have closed some VFDs.
- * Their numbers can be reused, so never walk the broken handle to set
- * delete-on-close flags. After resource-owner cleanup, unlink by name
- * without retrying a failed flush.
- */
-static void
-discard_broken_writer(TempResultEntry *entry)
-{
-	MemoryContext old = CurrentMemoryContext;
-	int			save_interrupts = InterruptHoldoffCount;
-	int			save_cancel = QueryCancelHoldoffCount;
-
-	PG_TRY();
-	{
-		char	   *name = store_name(entry->vid);
-
-		BufFileDeleteFileSet(&get_shareinput_fileset()->fs, name, true);
-		pfree(name);
-	}
-	PG_CATCH();
-	{
-		InterruptHoldoffCount = save_interrupts;
-		QueryCancelHoldoffCount = save_cancel;
-		MemoryContextSwitchTo(old);
-		FlushErrorState();
-		ereport(WARNING, (errmsg("could not remove catalogless workfile for table \"%s\"", entry->name)));
-	}
-	PG_END_TRY();
+	hash_seq_init(&status, tempResultHash);
+	while ((entry = hash_seq_search(&status)) != NULL)
+		TempResultCloseWriter(entry);
 }
 
 static void
@@ -569,41 +506,7 @@ TempResultReleaseEntry(TempResultEntry *entry)
 	TupleDesc	tupdesc = entry->tupdesc;
 	GpPolicy   *policy = entry->policy;
 
-	if (entry->writer_owner)
-	{
-		if (!entry->suspended && !entry->broken)
-			TempResultTruncate(entry, entry->end);
-		if (entry->broken)
-		{
-			/*
-			 * A partial create or truncate can leave the BufFile missing
-			 * or stale.  Release only this writer's still-registered files.
-			 * Its private owner holds nothing else.
-			 */
-			ResourceOwnerRelease(entry->writer_owner, RESOURCE_RELEASE_AFTER_LOCKS,
-								 false, false);
-			discard_broken_writer(entry);
-		}
-		else
-		{
-			/* FileClose unlinks each component independently, even on abort. */
-			BufFileSetIsTempFile(entry->writer, true);
-			BufFileClose(entry->writer);
-		}
-		entry->writer = NULL;
-		ResourceOwnerDelete(entry->writer_owner);
-		entry->writer_owner = NULL;
-	}
-	if (entry->writer_context)
-	{
-		MemoryContextDelete(entry->writer_context);
-		entry->writer_context = NULL;
-	}
-	if (entry->work_set)
-	{
-		workfile_mgr_close_set(entry->work_set);
-		entry->work_set = NULL;
-	}
+	TempResultCloseWriter(entry);
 	if (entry->binding)
 	{
 		TempResultName *binding = entry->binding;
@@ -657,66 +560,6 @@ TempResultRemove(const char *name, int32 vid)
 		ResetPlanCache();
 }
 
-static char *
-store_name(int32 vid)
-{
-	return psprintf("CTMPRES_%d_%d", gp_session_id, vid);
-}
-
-/*
- * Open the local workfile of a catalogless temp table for reading.
- * The caller closes it with TempResultCloseReader when the scan ends.
- */
-BufFile *
-TempResultOpenReader(int32 vid)
-{
-	BufFile    *store;
-	MemoryContext oldcxt;
-	ResourceOwner oldowner;
-	char	   *name;
-
-	TempResultEnsureHash();
-
-	/*
-	 * Track readers until executor cleanup, including error paths. A cursor
-	 * may first open a file inside a savepoint and outlive its rollback, so
-	 * its VFD belongs to the top transaction, not the current subtransaction.
-	 */
-	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-	oldowner = CurrentResourceOwner;
-	CurrentResourceOwner = TopTransactionResourceOwner;
-	name = store_name(vid);
-	PG_TRY();
-	{
-		store = BufFileOpenFileSet(&get_shareinput_fileset()->fs, name, O_RDONLY, false);
-		tempResultOpenReaders = lappend(tempResultOpenReaders, store);
-	}
-	PG_FINALLY();
-	{
-		pfree(name);
-		CurrentResourceOwner = oldowner;
-		MemoryContextSwitchTo(oldcxt);
-	}
-	PG_END_TRY();
-
-	return store;
-}
-
-/*
- * Close a reader store opened by TempResultOpenReader.  Readers never delete
- * the files, only the writer does.
- */
-void
-TempResultCloseReader(BufFile *store)
-{
-	/* An executor-context callback can run after transaction cleanup. */
-	if (list_member_ptr(tempResultOpenReaders, store))
-	{
-		tempResultOpenReaders = list_delete_ptr(tempResultOpenReaders, store);
-		BufFileClose(store);
-	}
-}
-
 /*
  * End-of-transaction cleanup: drop all registered temp results and close
  * all reader stores.  Catalogless temp tables only live until
@@ -745,8 +588,7 @@ TempResultXactCallback(XactEvent event, void *arg)
 			return;
 	}
 
-	while (tempResultOpenReaders != NIL)
-		TempResultCloseReader((BufFile *) linitial(tempResultOpenReaders));
+	TempResultCloseReaders();
 
 	list_free_deep(tempResultUndo);
 	tempResultUndo = NIL;
@@ -806,88 +648,11 @@ TempResultBeginWrite(TempResultEntry *entry)
 	entry->writing = true;
 }
 
-/* One open, non-sequential BufFile holds the charges until DROP or EOXact. */
-BufFile *
-TempResultCreateWriter(TempResultEntry *entry, int batch)
-{
-	MemoryContext oldcxt;
-	ResourceOwner oldowner = CurrentResourceOwner;
-
-	if (entry->broken)
-		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						errmsg("cannot append to catalogless temp table \"%s\" after a storage error",
-							   entry->name),
-						errhint("Drop and recreate the table before appending more rows.")));
-
-	if (batch != entry->nbatches ||
-		(entry->writer && !entry->suspended))
-		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						errmsg("catalogless temp table batch sequence mismatch"),
-						errdetail("Table \"%s\" expected batch %d, received %d.",
-								  entry->name, entry->nbatches, batch)));
-
-	if (!entry->writer_context)
-		entry->writer_context = AllocSetContextCreate(TopMemoryContext,
-													  "Catalogless writer", ALLOCSET_SMALL_SIZES);
-	oldcxt = MemoryContextSwitchTo(entry->writer_context);
-	PG_TRY();
-	{
-		if (!entry->writer)
-		{
-			char	   *name = store_name(entry->vid);
-			uint32		version = CATALOGLESS_FORMAT_VERSION;
-			FileSet    *fileset = &get_shareinput_fileset()->fs;
-
-			entry->work_set = workfile_mgr_create_set("CataloglessTemp", name, true);
-			/* BufFile also uses the creating owner for later components. */
-			entry->writer_owner = ResourceOwnerCreate(TopTransactionResourceOwner,
-													  "Catalogless writer");
-			CurrentResourceOwner = entry->writer_owner;
-			entry->broken = true;
-			entry->writer = BufFileCreateFileSet(fileset, name, entry->work_set);
-			entry->broken = false;
-			CurrentResourceOwner = oldowner;
-			pfree(name);
-			BufFileWrite(entry->writer, &version, sizeof(version));
-		}
-		else
-		{
-			/* Resume can fail after allocating the buffer. Never resume it twice. */
-			entry->broken = true;
-			BufFileResume(entry->writer);
-			entry->broken = false;
-			entry->suspended = false;
-			/* Resume rewinds to zero. Seek to our own segment's saved end. */
-			if (BufFileSeek(entry->writer, entry->end.fileno, entry->end.offset, SEEK_SET))
-				elog(ERROR, "could not seek to catalogless append position");
-		}
-	}
-	PG_FINALLY();
-	{
-		CurrentResourceOwner = oldowner;
-		MemoryContextSwitchTo(oldcxt);
-	}
-	PG_END_TRY();
-	return entry->writer;
-}
-
-void
-TempResultFinishWriter(TempResultEntry *entry)
-{
-	uint32		marker = 0;
-
-	/* Even a writer with zero rows must publish this generation. */
-	BufFileWrite(entry->writer, &marker, sizeof(marker));
-	BufFileSuspend(entry->writer);
-	entry->suspended = true;
-	BufFileTell(entry->writer, &entry->end.fileno, &entry->end.offset);
-}
-
 void
 TempResultPublish(TempResultEntry *entry)
 {
 	Assert(entry->writing);
-	Assert(Gp_role == GP_ROLE_DISPATCH || entry->suspended);
+	Assert(Gp_role == GP_ROLE_DISPATCH || entry->writer > 0);
 	entry->nbatches++;
 	entry->writing = false;
 }

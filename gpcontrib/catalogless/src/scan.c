@@ -32,13 +32,12 @@
 #include "parser/parsetree.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
-#include "storage/buffile.h"
 
 /* Reader payload: name, virtual id, batch count. Writer adds descriptor/policy. */
 typedef struct CataloglessState
 {
 	CustomScanState css;
-	BufFile    *store;
+	TempResultStream *store;
 	TempResultEntry *entry;
 	TupleTableSlot *row_slot;
 	int			batch;
@@ -154,11 +153,11 @@ read_next(ScanState *ss)
 			uint32		version;
 
 			state->store = TempResultOpenReader(vid);
-			BufFileReadExact(state->store, &version, sizeof(version));
+			TempResultRead(state->store, &version, sizeof(version));
 			if (version != CATALOGLESS_FORMAT_VERSION)
 				elog(ERROR, "invalid catalogless workfile version");
 		}
-		BufFileReadExact(state->store, &len, sizeof(len));
+		TempResultRead(state->store, &len, sizeof(len));
 		if (len)
 		{
 			MinimalTuple tuple;
@@ -167,7 +166,7 @@ read_next(ScanState *ss)
 				elog(ERROR, "invalid catalogless tuple length %u", len);
 			tuple = palloc(len);
 			tuple->t_len = len;
-			BufFileReadExact(state->store, (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET,
+			TempResultRead(state->store, (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET,
 							 len - MINIMAL_TUPLE_DATA_OFFSET);
 			ExecStoreMinimalTuple(tuple, input, true);
 			if (state->row_slot)
@@ -425,13 +424,13 @@ write_exec(CustomScanState *css)
 		tuple = toast_build_flattened_tuple(state->entry->tupdesc, slot->tts_values, slot->tts_isnull);
 		/* Write a MinimalTuple without allocating a second copy of the row. */
 		len = tuple->t_len - MINIMAL_TUPLE_OFFSET;
-		BufFileWrite(state->store, &len, sizeof(len));
-		BufFileWrite(state->store, (char *) tuple->t_data + MINIMAL_TUPLE_OFFSET + MINIMAL_TUPLE_DATA_OFFSET,
+		TempResultWrite(state->store, &len, sizeof(len));
+		TempResultWrite(state->store, (char *) tuple->t_data + MINIMAL_TUPLE_OFFSET + MINIMAL_TUPLE_DATA_OFFSET,
 					 len - MINIMAL_TUPLE_DATA_OFFSET);
 		heap_freetuple(tuple);
 		count++;
 	}
-	TempResultFinishWriter(state->entry);
+	TempResultFinishWriter(state->entry, state->store);
 	state->store = NULL;
 	TempResultPublish(state->entry);
 	state->entry->rowcount += count;
