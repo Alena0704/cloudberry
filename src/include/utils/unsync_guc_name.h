@@ -190,6 +190,7 @@
 		"gp_enable_agg_distinct_pruning",
 		"gp_enable_agg_pushdown",
 		"gp_enable_ao_indexscan",
+		"catalogless.enable",
 		"gp_enable_direct_dispatch",
 		"gp_enable_explain_allstat",
 		"gp_enable_fast_sri",

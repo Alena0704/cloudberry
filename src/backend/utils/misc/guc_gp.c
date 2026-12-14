@@ -15,6 +15,7 @@
  *--------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include <float.h>
 #include <sys/stat.h>
@@ -699,6 +700,15 @@ struct config_bool ConfigureNamesBool_gp[] =
 			GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE
 		},
 		&gp_enable_hashjoin_size_heuristic,
+		false,
+		NULL, NULL, NULL
+	},
+	{
+		{"catalogless.enable", PGC_SUSET, CLIENT_CONN_STATEMENT,
+			gettext_noop("Allows creation of catalogless temporary tables."),
+			NULL
+		},
+		&catalogless_enabled,
 		false,
 		NULL, NULL, NULL
 	},

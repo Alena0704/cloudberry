@@ -15,6 +15,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include "access/htup_details.h"
 #include "access/reloptions.h"
@@ -614,6 +615,15 @@ ProcessUtility(PlannedStmt *pstmt,
 	PG_END_TRY();
 }
 
+static void ProcessUtilityImpl(PlannedStmt *pstmt,
+						const char *queryString,
+						bool readOnlyTree,
+						ProcessUtilityContext context,
+						ParamListInfo params,
+						QueryEnvironment *queryEnv,
+						DestReceiver *dest,
+						QueryCompletion *qc);
+
 /*
  * standard_ProcessUtility itself deals only with utility commands for
  * which we do not provide event trigger support.  Commands that do have
@@ -627,6 +637,20 @@ ProcessUtility(PlannedStmt *pstmt,
  */
 void
 standard_ProcessUtility(PlannedStmt *pstmt,
+						const char *queryString,
+						bool readOnlyTree,
+						ProcessUtilityContext context,
+						ParamListInfo params,
+						QueryEnvironment *queryEnv,
+						DestReceiver *dest,
+						QueryCompletion *qc)
+{
+	CataloglessProcessUtility(pstmt, queryString, readOnlyTree, context,
+							  params, queryEnv, dest, qc, ProcessUtilityImpl);
+}
+
+static void
+ProcessUtilityImpl(PlannedStmt *pstmt,
 						const char *queryString,
 						bool readOnlyTree,
 						ProcessUtilityContext context,
