@@ -103,7 +103,10 @@ retained for rollback. Results have no relation OID or per-result catalog
 dependencies. Use built-in non-composite columns, built-in collations and
 built-in distribution operator classes. Supported operations include SELECT,
 append-only INSERT and DROP TABLE. Queries involving these results use the
-PostgreSQL planner, including in sessions with ORCA enabled.
+PostgreSQL planner, including in sessions with ORCA enabled. Catalogless
+disables direct dispatch during planning of reads and writes so other hooks
+see the same set of segments that will execute the plan. For example, Anser
+uses this set to count the producers of a runtime filter.
 
 ## Regression tests
 
@@ -112,3 +115,9 @@ cluster with the usual regression modules installed. The session test covers
 autocommit, prepared statements, savepoints, full rollback, all three commit
 actions and DISCARD. The workfile test checks retained byte charges and
 rollback after failed appends.
+
+To check interaction with Anser, use a three-segment cluster with
+`anser.enable = on` and preload `anser` before `catalogless` on all nodes.
+Run `psql -X -f gpcontrib/catalogless/test/anser.sql` in a database with
+the extension installed. The test checks the plan and match counts for a
+skewed join, CTAS and INSERT. Repeat with the preload order reversed.
