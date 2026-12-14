@@ -70,6 +70,59 @@ EXECUTE cls_read;
 {1,2,3,4,5,6,7,8,9}
 DEALLOCATE cls_read;
 DEALLOCATE cls_add;
+-- A held portal materializes the remainder at commit.
+BEGIN;
+DECLARE cls_hold CURSOR WITH HOLD FOR SELECT i FROM cls WHERE i <= 3 ORDER BY i;
+FETCH 1 FROM cls_hold;
+1
+COMMIT;
+FETCH ALL FROM cls_hold;
+2
+3
+CLOSE cls_hold;
+-- A live reader must stop DISCARD TEMP before core clears the namespace.
+CREATE TEMP TABLE cls_heap AS SELECT 17 AS i DISTRIBUTED BY (i);
+BEGIN;
+DECLARE cls_busy CURSOR FOR SELECT i FROM cls ORDER BY i;
+SAVEPOINT before_discard;
+DISCARD TEMP;
+ERROR:  cannot DROP TABLE "cls" because it is being used by active queries in this session
+ROLLBACK TO before_discard;
+FETCH 2 FROM cls_busy;
+1
+2
+CLOSE cls_busy;
+COMMIT;
+SELECT i FROM cls_heap;
+17
+-- An ordinary distributed plan may run on a writer QE too.
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO cls_heap
+      SELECT i + length(catalogless.catalogless_discard_internal()::text) FROM cls_heap;
+    RAISE EXCEPTION 'user query discarded writer state';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%catalogless_discard_internal%' THEN RAISE; END IF;
+  END;
+  BEGIN
+    PERFORM catalogless.catalogless_drop_internal('missing', 1) FROM cls_heap;
+    RAISE EXCEPTION 'user query entered the internal drop function';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%catalogless_drop_internal%' THEN RAISE; END IF;
+  END;
+END $$;
+SELECT count(*) FROM cls;
+9
+DROP TABLE cls_heap;
+-- The coordinator rejects user PREPARE before the pre-prepare callback.
+BEGIN;
+INSERT INTO cls VALUES (88);
+PREPARE TRANSACTION 'catalogless_session_prepare';
+ERROR:  PREPARE TRANSACTION is not yet supported in Apache Cloudberry
+ROLLBACK;
+SELECT count(*), sum(i) FROM cls;
+9|45
 -- Exercise all actions together, including empty readers after DELETE ROWS.
 BEGIN;
 CREATE TEMP TABLE cls_keep WITH (catalogless) ON COMMIT PRESERVE ROWS AS
@@ -130,6 +183,11 @@ SELECT count(*) FROM cls;
 10
 DISCARD TEMP;
 CREATE TEMP TABLE cls WITH (catalogless) AS SELECT 20 AS i DISTRIBUTED REPLICATED;
+SELECT * FROM cls;
+20
+-- Direct calls must not silently clear the session.
+SELECT catalogless.catalogless_discard_internal();
+ERROR:  catalogless_discard_internal is restricted to dispatched writer commands
 SELECT * FROM cls;
 20
 DISCARD ALL;
