@@ -17,11 +17,15 @@ limitations under the License.
 
 # Catalogless temporary results as a Cloudberry extension
 
-`gpcontrib/catalogless` provides transaction-local intermediate results using
+`gpcontrib/catalogless` provides session-local intermediate results using
 ordinary table-reference syntax. The idea originates in
 [Open GPDB PR #429](https://github.com/open-gpdb/gpdb/pull/429), source revision
 `cd8687966a42ae730d299e52bb841dbdeba40da5`. This implementation targets Cloudberry
-base `856a5ca4490` and uses shared buffered files.
+base `856a5ca4490`.
+
+The [extension README](../gpcontrib/catalogless/README.md) defines the
+installation and upgrade procedure, SQL lifetime rules and workfile limits.
+This document covers the implementation and its interaction with Cloudberry.
 
 ## Enabling the extension
 
@@ -46,11 +50,14 @@ INSERT INTO stage VALUES (10001, 4), (10002, 5);
 INSERT INTO stage SELECT id + 10002, k FROM stage WHERE id <= 100;
 SELECT k, count(*) FROM stage GROUP BY k ORDER BY k;
 COMMIT;
+SELECT count(*) FROM stage; -- 10102
+DROP TABLE stage;
 ```
 
-The table disappears at the end of the top-level transaction. In autocommit it
-therefore disappears immediately after CTAS. `WITH (catalogless=false)` follows
-the ordinary TEMP path. Disabling creation does not hide existing results.
+The default is `ON COMMIT PRESERVE ROWS`, including in autocommit.
+See the [lifetime rules](../gpcontrib/catalogless/README.md#lifetime) for
+`ON COMMIT DELETE ROWS`, `ON COMMIT DROP`, rollback and DISCARD.
+`WITH (catalogless=false)` follows the ordinary TEMP path.
 
 ## Catalog and VACUUM workload
 
@@ -64,7 +71,7 @@ It reduces the catalog work that makes frequent VACUUM necessary and expensive.
 Extension installation and first-use temporary-namespace initialization still
 create their normal catalog objects. This feature does not remove existing
 catalog bloat or the need to vacuum other catalog and table activity. Avoided
-catalog entries are tested; VACUUM runtime and long-term bloat are not measured.
+catalog entries are tested. VACUUM runtime and long-term bloat are unmeasured.
 
 ## Statement analysis and execution
 
@@ -93,12 +100,13 @@ In particular, resolving an explicit schema with
 `LookupExplicitNamespace(..., true)` tolerates a missing schema but still
 raises an error if the user lacks USAGE.
 
-The replacement RangeFunction carries a session identifier for the result
-and its column definitions. The path hook supplies a CataloglessRead CustomScan
+The replacement RangeFunction carries the virtual result ID and the column
+definitions. The path hook supplies a CataloglessRead CustomScan
 with the saved distribution policy. Queries using these scans and writes run
-with the PostgreSQL planner even when the session uses ORCA. The executor
-checks the identity and role again before dispatch. CREATE and DROP reset the
-plan cache so reanalysis starts from the original SQL tree.
+with the PostgreSQL planner even when the session uses ORCA. Direct dispatch
+is disabled before planning so other hooks see all participating segments.
+The executor checks the identity and role again before dispatch. CREATE and
+DROP reset the plan cache so reanalysis starts from the original SQL tree.
 
 INSERT uses a CreateTableAsStmt with an internal analyzed option. This keeps
 the source query visible to dependency tracking, locking and resource queues.
@@ -125,49 +133,48 @@ name, or NULL if none exists. A catalogless result has no OID.
 
 ## Storage and rollback
 
-Each participating segment keeps one random-access BufFile and a pinned
-workfile set per result. The writer has a private resource owner under
-TopTransactionResourceOwner. Rows have a length and a flattened MinimalTuple
-body without leading alignment padding. A version word starts the stream.
-A zero length ends each command, including an empty append. A large logical
-file spans physical components of up to 1 GiB. Normal workfile limits and
-temp_file_limit apply.
+Each participating segment has one writer per result. The writer creates
+inter-transaction temporary files with `OpenTemporaryFile(true, ...)` and
+registers components of up to 1 GiB in a single workfile set. The shared
+directory maps the distributed session ID, virtual result ID and component
+number to a local path. Only the writer removes files and directory entries.
+See [storage and visibility](../gpcontrib/catalogless/README.md#storage-and-visibility)
+for tablespace selection, capacity and accounting across commits.
 
 ### Sharing a published prefix
 
-The documented contract of `BufFileOpenFileSet` in `buffile.c` requires the
-creator to close or export the file before a reader opens it. This extension
-uses `BufFileSuspend` and keeps the writer available for later appends.
-**This use is outside the documented sharing contract.** It depends on the
-following properties of this Cloudberry version.
+A version word starts the stream. Each row contains a length and a flattened
+MinimalTuple body without leading alignment padding. The writer appends a
+zero-length marker for every command, including an empty append, and flushes
+the last buffer before publishing the new batch count. Reads and writes stop
+at component boundaries and continue in the next file.
 
-- There is one writer per result on each participating segment. It writes
-  the end marker and calls `BufFileSuspend` to flush buffered bytes and
-  release the buffer. The coordinator publishes the next command count
-  only after successful execution on the participating segments.
-- Each reader opens a separate handle with `O_RDONLY`. ExecutorStart saves
-  the published count in a private plan copy before dispatch. Readers stop
-  at that many end markers, even if a buffer contains later bytes. A cursor
-  and a self-insert keep their original count. Byte offsets are local to
-  each segment.
-- Resume rewinds the writer. It seeks to the saved local end before writing,
-  leaving every previously published byte intact. On rollback the writer
-  truncates only the discarded suffix. Cursors created in the aborted
-  subtransaction are discarded. Older cursors can still read their prefix.
-  DROP rejects active readers and defers deletion while rollback is possible.
+Each reader opens independent read-only handles. ExecutorStart captures the
+visible batch count before dispatch. A scan stops after that many markers,
+even if its buffer contains later bytes. This keeps a cursor or a self-insert
+on the same prefix. A held cursor materializes its remaining rows at commit.
 
-These properties need rechecking if buffering, component discovery or cursor
-lifetime changes. Reusing the cached plan can leave cost estimates stale.
+### Rollback and cleanup
 
-### Storage errors
+The registry tracks the committed row count, batch count and local byte
+offset. The first change at a savepoint saves another such position.
+Rollback discards newly created results, restores hidden names and truncates
+appends to the saved positions. If truncation fails, the writer rejects
+further appends with SQLSTATE 55000. Drop and recreate the result to resume
+writing.
 
-Savepoint undo restores each local end, command count and row count. A failed
-append is truncated before suspending the writer. After a truncate or resume
-failure, that segment rejects new appends with SQLSTATE 55000. Drop and
-recreate the result to resume writing. A partially truncated BufFile may
-contain stale descriptor numbers. Cleanup releases the files still registered
-to that writer's resource owner and removes components by name. Persistent
-filesystem errors can leave orphaned components.
+During distributed two-phase commit a writer retains undo across PREPARE.
+The command finishing the prepared transaction can fail after the commit has
+been recorded. Its abort callback checks the prepared XID in CLOG before
+applying or undoing the changes. Ordinary commit cleanup runs after the WAL
+commit record and must never raise ERROR.
+
+The coordinator checks for active readers before core dispatches
+`DISCARD TEMP`. For `DISCARD ALL`, core first closes portals. The extension
+then dispatches `catalogless_discard_internal()` to clear writer state while
+leaving ordinary segment temp namespaces alone. A distributed user plan can
+also run on a writer, so both internal cleanup functions check how the
+command reached that writer.
 
 ## Server changes and limits
 
@@ -178,23 +185,25 @@ after a short or failed write. A successful shrink in FileTruncate releases
 the discarded bytes. The module uses existing file interfaces and standard
 SPI behavior.
 
-The registry accepts up to 1,024 entries per transaction, including hidden
+The registry accepts up to 1,024 entries per session, including hidden
 drops. Eight sessions at this bound could exhaust a segment's default pool
-of 8,192 workfile sets. The stream has a signed 32-bit generation limit.
+of 8,192 workfile sets. Session-local result IDs and the batch count of
+each stream are signed 32-bit integers.
 
 Use built-in non-composite columns, built-in collations and distribution
 operator classes. UPDATE, DELETE and MERGE targets, indexes, statistics,
 row locking, RETURNING, ON CONFLICT, data-modifying CTEs in an append,
-WITH NO DATA, ON COMMIT options and CTAS AS EXECUTE are unsupported.
+WITH NO DATA and CTAS AS EXECUTE are unsupported.
 
 ## Focused regression tests
 
 The extension Makefile lists `catalogless_temp`, `catalogless_security`,
-`catalogless_insert`, `catalogless_subxact`, `catalogless_workfiles`, and
-`catalogless_extension`. Run `make -C gpcontrib/catalogless installcheck` against
-a cluster with the preload configuration. The regression driver installs the
-extension in its test database. Put the matching server's `bin` directory on
-PATH and install the usual `gp_inject_fault` regression module. Install
+`catalogless_insert`, `catalogless_subxact`, `catalogless_workfiles`,
+`catalogless_session` and `catalogless_extension`.
+Run `make -C gpcontrib/catalogless installcheck` against a cluster with the
+preload configuration. The regression driver installs the extension in its
+test database. Put the matching server's `bin` directory on PATH and install
+the usual `gp_inject_fault` regression module. Install
 `gp_debug_numsegments` for the CTAS regression that checks a result
 distributed to fewer than all segments.
 The VM validation also runs the existing server `workfile_limits` test and

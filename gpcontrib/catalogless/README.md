@@ -22,6 +22,11 @@ and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
 in the target database. The server must include the statement transformation
 hook and the MPP plan and workfile fixes used by this extension.
 
+For an upgrade from 1.0, install the library and SQL scripts on all nodes,
+restart the cluster, then run `ALTER EXTENSION catalogless UPDATE TO '1.1'`
+in each database that has the extension, including any such template
+databases. Version 1.1 adds the writer function used by `DISCARD ALL`.
+
 ## Lifetime
 
 A superuser can enable creation with `SET catalogless.enable = on`. Disabling
@@ -66,9 +71,13 @@ since the last commit. Rolling back to a savepoint restores the state at
 that savepoint. Dropping a previously committed result retains its disk
 charges until the transaction commits because rollback can restore it.
 
-`DISCARD TEMP` clears the session's results and supports rollback.
-`DISCARD ALL` also clears them. Cloudberry emits its usual notice for
-`DISCARD ALL`. Disconnecting releases the files. If the writer gang is lost
+`DISCARD TEMP` clears the session's results and supports rollback. The
+coordinator rejects it before dispatch if a cursor is still reading a
+result. `DISCARD ALL` closes portals first. It sends a separate cleanup
+command to the segment writers for catalogless results only. Cloudberry
+keeps its usual notice and handling of ordinary temporary tables.
+
+Disconnecting releases the files. If the writer gang is lost
 and Cloudberry resets the distributed session, its temporary results are lost
 as well. With connection pooling, use session affinity and clear temporary
 objects before reusing a backend for another client.
@@ -83,6 +92,11 @@ across commits until truncation or close. Inter-transaction files use the
 database's default tablespace. The usual `temp_file_limit` and Cloudberry
 workfile limits apply.
 
+On each segment, the workfile set retains the `gp_command_count` of the
+command that created it. This is the CTAS or the first INSERT after
+`ON COMMIT DELETE ROWS`. With `ON COMMIT PRESERVE ROWS`, later INSERTs in
+other transactions count toward the same `gp_workfile_limit_per_query` budget.
+
 The extension reserves a shared path directory at startup on each instance,
 sized for `gp_workfile_max_entries` components. Each key contains the session
 ID, result ID and component number. Reader processes open the matching paths
@@ -94,9 +108,13 @@ cursor or an INSERT that reads its own target.
 Each result remembers the committed batch count, row count and local byte
 offset. A savepoint saves the same information on first modification.
 During distributed two-phase commit, writer processes keep the old position
-until the prepared transaction's outcome is known. A failed tail truncation
-prevents further appends on that writer. Drop and recreate the result to
-resume writing.
+until the prepared transaction's outcome is known. Even if the command
+finishing that transaction fails, the writer follows the recorded status
+of the prepared transaction. Cloudberry rejects user-issued
+`PREPARE TRANSACTION` on the coordinator before the extension callback.
+
+A failed tail truncation prevents further appends on that writer. Drop and
+recreate the result to resume writing.
 
 The session registry allows up to 1,024 identities including hidden entries
 retained for rollback. Results have no relation OID or per-result catalog
@@ -113,8 +131,9 @@ uses this set to count the producers of a runtime filter.
 Run `make -C gpcontrib/catalogless installcheck` against the preloaded
 cluster with the usual regression modules installed. The session test covers
 autocommit, prepared statements, savepoints, full rollback, all three commit
-actions and DISCARD. The workfile test checks retained byte charges and
-rollback after failed appends.
+actions, held cursors across commit, DISCARD with a live reader and rejection
+of user-issued PREPARE TRANSACTION. The workfile test checks retained byte
+charges and rollback after failed appends.
 
 To check interaction with Anser, use a three-segment cluster with
 `anser.enable = on` and preload `anser` before `catalogless` on all nodes.
