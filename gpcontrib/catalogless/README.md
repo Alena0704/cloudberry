@@ -96,8 +96,10 @@ temporary name is already taken by a catalogless table or an ordinary
 relation, `IF NOT EXISTS` emits a notice and keeps the original object,
 columns and rows. A skipped `CREATE TABLE AS` does not execute its source
 query. Without `IF NOT EXISTS`, the duplicate name raises SQLSTATE `42P07`.
-When the extension skips a CTAS under `EXPLAIN`, it returns zero plan rows
-even in structured formats such as JSON.
+For a skipped CTAS, plain `EXPLAIN` returns zero plan rows. JSON, XML and
+YAML return the same `CREATE TABLE AS` marker as an ordinary table. For
+example, `EXPLAIN (FORMAT JSON)` returns one row containing
+`["CREATE TABLE AS"]`.
 
 In this Cloudberry version, `CREATE TABLE IF NOT EXISTS ... AS SELECT ...`
 uses the default distribution rules. The parser rejects a trailing

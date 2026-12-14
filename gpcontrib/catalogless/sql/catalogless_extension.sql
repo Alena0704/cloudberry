@@ -192,6 +192,30 @@ BEGIN
     RAISE EXCEPTION 'IF NOT EXISTS changed the original relation or its rows';
   END IF;
 END $$;
+-- Match core's structured output without ever planning SELECT 1/0.
+SET LOCAL client_min_messages = warning;
+DO $$
+DECLARE
+  fmt text;
+  heap_plan text;
+  actual text;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['json', 'xml', 'yaml'] LOOP
+    EXECUTE format('EXPLAIN (FORMAT %s) CREATE TEMP TABLE IF NOT EXISTS ce_heap USING heap AS SELECT 1/0 AS id', fmt)
+      INTO STRICT heap_plan;
+    EXECUTE format('EXPLAIN (FORMAT %s) CREATE TEMP TABLE IF NOT EXISTS ce_heap WITH (catalogless) AS SELECT 1/0 AS id', fmt)
+      INTO STRICT actual;
+    IF actual IS DISTINCT FROM heap_plan THEN
+      RAISE EXCEPTION 'wrong % output for skipped catalogless CTAS', fmt;
+    END IF;
+    EXECUTE format('EXPLAIN (ANALYZE, FORMAT %s) CREATE TEMP TABLE IF NOT EXISTS cl_guard USING heap AS SELECT 1/0 AS id', fmt)
+      INTO STRICT actual;
+    IF actual IS DISTINCT FROM heap_plan THEN
+      RAISE EXCEPTION 'wrong % output for skipped heap CTAS', fmt;
+    END IF;
+  END LOOP;
+END $$;
+RESET client_min_messages;
 RESET search_path;
 SAVEPOINT forbidden_copy;
 COPY cl_guard TO STDOUT;
