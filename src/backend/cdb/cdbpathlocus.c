@@ -157,7 +157,16 @@ cdb_build_distribution_keys(PlannerInfo *root, Index rti, GpPolicy *policy)
 		List	   *mergeopfamilies;
 		EquivalenceClass *eclass;
 
-		get_atttypetypmodcoll(rte->relid, policy->attrs[i], &typeoid, &type_mod, &varcollid);
+		if (rte->cataloglessId)
+		{
+			int			index = policy->attrs[i] - 1;
+
+			typeoid = list_nth_oid(rte->coltypes, index);
+			type_mod = list_nth_int(rte->coltypmods, index);
+			varcollid = list_nth_oid(rte->colcollations, index);
+		}
+		else
+			get_atttypetypmodcoll(rte->relid, policy->attrs[i], &typeoid, &type_mod, &varcollid);
 		expr = makeVar(rti, policy->attrs[i], typeoid, type_mod, varcollid, 0);
 
 		/*

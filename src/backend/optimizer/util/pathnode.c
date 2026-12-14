@@ -3527,6 +3527,11 @@ create_namedtuplestorescan_path(PlannerInfo *root, RelOptInfo *rel,
 	 * follow the distribution of base relation.
 	 */
 	pathnode->locus = cdbpathlocus_from_baserel(root, rel, 0);
+	if (planner_rt_fetch(rel->relid, root)->cataloglessId)
+	{
+		pathnode->rescannable = true;
+		pathnode->sameslice_relids = rel->relids;
+	}
 	cost_namedtuplestorescan(pathnode, root, rel, pathnode->param_info);
 
 	return pathnode;

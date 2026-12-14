@@ -16,6 +16,7 @@
  */
 
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include <limits.h>
 #include <math.h>
@@ -3662,7 +3663,10 @@ set_namedtuplestore_pathlist(PlannerInfo *root, RelOptInfo *rel,
 	Relids		required_outer;
 	Relation	relation = NULL;
 
-	relation = relation_open(rte->relid, NoLock);
+	if (rte->cataloglessId)
+		CataloglessPlanScan(rel, rte);
+	else
+		relation = relation_open(rte->relid, NoLock);
 	/* Mark rel with estimated output rows, width, etc */
 	set_namedtuplestore_size_estimates(root, rel);
 
@@ -3673,13 +3677,14 @@ set_namedtuplestore_pathlist(PlannerInfo *root, RelOptInfo *rel,
 	 */
 	required_outer = rel->lateral_relids;
 	/* Use base table or matview's policy */
-	if (rel->cdbpolicy == NULL)
+	if (relation && rel->cdbpolicy == NULL)
 		rel->cdbpolicy = relation->rd_cdbpolicy;
 
 	/* Generate appropriate path */
 	add_path(rel, create_namedtuplestorescan_path(root, rel, required_outer), root);
 
-	relation_close(relation, NoLock);
+	if (relation)
+		relation_close(relation, NoLock);
 	/* Select cheapest path (pretty easy in this case...) */
 	set_cheapest(rel);
 }

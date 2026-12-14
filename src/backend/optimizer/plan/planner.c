@@ -17,6 +17,7 @@
  */
 
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include <limits.h>
 #include <math.h>
@@ -348,7 +349,9 @@ planner(Query *parse, const char *query_string, int cursorOptions,
 		/* Skip the query tree scan, assume unsafe */
 		optimizer_options->create_parallel_plan = false;
 	}
-	if (planner_hook)
+	if (CataloglessNeedsPlanner(parse))
+		result = CataloglessPlanner(parse, query_string, cursorOptions, boundParams, optimizer_options);
+	else if (planner_hook)
 	{
 		if (log_optimization_time)
 			INSTR_TIME_SET_CURRENT(starttime);
