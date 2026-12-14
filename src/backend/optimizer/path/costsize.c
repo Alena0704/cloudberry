@@ -1912,13 +1912,24 @@ cost_namedtuplestorescan(Path *path, PlannerInfo *root,
 	Cost		run_cost = 0;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
+	double		tuples = baserel->tuples;
 
 	/* Should only be applied to base relations that are Tuplestores */
 	Assert(baserel->relid > 0);
 	Assert(baserel->rtekind == RTE_NAMEDTUPLESTORE);
 
-	/* Mark the path with the correct row estimate */
-	if (param_info)
+	/*
+	 * Session ENRs publish a global count on the QD. Ordinary transition
+	 * tables already report the number of tuples in their local store.
+	 */
+	if (planner_rt_fetch(baserel->relid, root)->cataloglessId)
+	{
+		ADJUST_BASESCAN(baserel, localrel, param_info, localparam);
+
+		path->rows = localparam ? localparam->ppi_rows : localrel->rows;
+		tuples = localrel->tuples;
+	}
+	else if (param_info)
 		path->rows = param_info->ppi_rows;
 	else
 		path->rows = baserel->rows;
@@ -1931,7 +1942,7 @@ cost_namedtuplestorescan(Path *path, PlannerInfo *root,
 
 	startup_cost += qpqual_cost.startup;
 	cpu_per_tuple += cpu_tuple_cost + qpqual_cost.per_tuple;
-	run_cost += cpu_per_tuple * baserel->tuples;
+	run_cost += cpu_per_tuple * tuples;
 
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
