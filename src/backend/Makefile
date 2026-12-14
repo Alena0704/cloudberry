@@ -23,7 +23,7 @@ SUBDIRS = access archive backup bootstrap catalog parser commands executor \
 	statistics storage tcop tsearch utils $(top_builddir)/src/timezone \
 	jit task crypto
 
-SUBDIRS += fts cdb
+SUBDIRS += fts cdb catalogless
 ifeq ($(enable_orca),yes)
 SUBDIRS += gporca gpopt
 endif

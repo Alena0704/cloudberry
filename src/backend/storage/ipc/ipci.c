@@ -13,6 +13,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include <signal.h>
 
@@ -197,6 +198,7 @@ CalculateShmemSize(int *num_semaphores)
 	size = add_size(size, CheckpointerShmemSize());
 	size = add_size(size, CancelBackendMsgShmemSize());
 	size = add_size(size, WorkFileShmemSize());
+	size = add_size(size, CataloglessShmemSize());
 	size = add_size(size, ShareInputShmemSize());
 
 #ifdef FAULT_INJECTOR
@@ -413,6 +415,7 @@ CreateSharedMemoryAndSemaphores(void)
 	AsyncShmemInit();
 	BackendCancelShmemInit();
 	WorkFileShmemInit();
+	CataloglessShmemInit();
 	ShareInputShmemInit();
 
 	/*

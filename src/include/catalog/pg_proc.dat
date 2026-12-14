@@ -13092,3 +13092,23 @@
   proname => 'pg_stat_get_pages_all_visible', provolatile => 's',
   proparallel => 'r', prorettype => 'int8', proargtypes => 'oid',
   prosrc => 'pg_stat_get_pages_all_visible' },
+
+{ oid => '8208', descr => 'bytes stored by a session-local catalogless temp table',
+  proname => 'gp_catalogless_table_size', provolatile => 'v',
+  proparallel => 'u', prorettype => 'int8', proargtypes => 'text',
+  prosrc => 'catalogless_table_size' },
+
+{ oid => '8209', descr => 'return local catalogless table size on a writer segment',
+  proname => 'gp_catalogless_table_size_internal', provolatile => 'v',
+  proparallel => 'u', prorettype => 'int8', proargtypes => 'text int4 int4',
+  prosrc => 'catalogless_table_size_internal' },
+
+{ oid => '8210', descr => 'drop a catalogless temp table on a writer segment',
+  proname => 'gp_catalogless_drop_internal', provolatile => 'v',
+  proparallel => 'u', prorettype => 'void', proargtypes => 'text int4',
+  prosrc => 'catalogless_drop_internal' },
+
+{ oid => '8211', descr => 'discard catalogless temp tables on a writer segment',
+  proname => 'gp_catalogless_discard_internal', provolatile => 'v',
+  proparallel => 'u', prorettype => 'void', proargtypes => '',
+  prosrc => 'catalogless_discard_internal' },
