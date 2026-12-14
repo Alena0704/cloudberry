@@ -3181,6 +3181,8 @@ _equalRangeTblEntry(const RangeTblEntry *a, const RangeTblEntry *b)
 	COMPARE_NODE_FIELD(colcollations);
 	COMPARE_STRING_FIELD(enrname);
 	COMPARE_SCALAR_FIELD(enrtuples);
+	COMPARE_SCALAR_FIELD(cataloglessId);
+	COMPARE_SCALAR_FIELD(cataloglessBatches);
 	COMPARE_NODE_FIELD(alias);
 	COMPARE_NODE_FIELD(eref);
 	COMPARE_SCALAR_FIELD(lateral);

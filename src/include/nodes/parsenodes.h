@@ -1325,6 +1325,8 @@ typedef struct RangeTblEntry
 	 */
 	char	   *enrname;		/* name of ephemeral named relation */
 	Cardinality enrtuples;		/* estimated or actual from caller */
+	int32		cataloglessId;	/* session ENR identity, zero for query-local */
+	int32		cataloglessBatches; /* visible prefix at ExecutorStart */
 
 	/* GPDB: Valid for base-relations, true if GP_DIST_RANDOM
 	 * pseudo-function was specified as modifier in FROM-clause
