@@ -718,9 +718,13 @@ add_rte_to_flat_rtable(PlannerGlobal *glob, List *rteperminfos,
 	newrte->functions = NIL;
 	newrte->tablefunc = NULL;
 	newrte->values_lists = NIL;
-	newrte->coltypes = NIL;
-	newrte->coltypmods = NIL;
-	newrte->colcollations = NIL;
+	/* Reader QEs reconstruct the session ENR descriptor without a relid. */
+	if (!rte->cataloglessId)
+	{
+		newrte->coltypes = NIL;
+		newrte->coltypmods = NIL;
+		newrte->colcollations = NIL;
+	}
 	newrte->securityQuals = NIL;
 
 	glob->finalrtable = lappend(glob->finalrtable, newrte);

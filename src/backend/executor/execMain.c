@@ -38,6 +38,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "commands/catalogless.h"
 #include "pgstat.h"
 
 #include "access/heapam.h"
@@ -349,6 +350,8 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 */
 	estate = CreateExecutorState();
 	queryDesc->estate = estate;
+	if (Gp_role != GP_ROLE_EXECUTE)
+		CataloglessPrepareReads(queryDesc);
 
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 

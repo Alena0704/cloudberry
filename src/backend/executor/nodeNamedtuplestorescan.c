@@ -14,6 +14,7 @@
  */
 
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include "executor/execdebug.h"
 #include "executor/nodeNamedtuplestorescan.h"
@@ -34,6 +35,8 @@ NamedTuplestoreScanNext(NamedTuplestoreScanState *node)
 {
 	TupleTableSlot *slot;
 
+	if (node->reader)
+		return CataloglessReadNext(node->reader, node->ss.ss_ScanTupleSlot);
 	if (!node->relation)
 		return NULL;
 	/* We intentionally do not support backward scan. */
@@ -86,8 +89,7 @@ NamedTuplestoreScanState *
 ExecInitNamedTuplestoreScan(NamedTuplestoreScan *node, EState *estate, int eflags)
 {
 	NamedTuplestoreScanState *scanstate;
-	EphemeralNamedRelation enr;
-	void	*reldata = NULL;
+	RangeTblEntry *rte = exec_rt_fetch(node->scan.scanrelid, estate);
 
 	/* check for unsupported flags */
 	Assert(!(eflags & (EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK)));
@@ -106,20 +108,33 @@ ExecInitNamedTuplestoreScan(NamedTuplestoreScan *node, EState *estate, int eflag
 	scanstate->ss.ps.state = estate;
 	scanstate->ss.ps.ExecProcNode = ExecNamedTuplestoreScan;
 
-	enr = get_ENR(estate->es_queryEnv, node->enrname);
-	if (!enr)
-		elog(ERROR, "executor could not find named tuplestore \"%s\"",
-			 node->enrname);
-	/* reldata is NULL means tuplestore is persistent, need to be read. */
-	if (enr->reldata == NULL)
+	if (rte->cataloglessId)
 	{
-		reldata = (void*)tuplestore_open_shared_noerror(get_shareinput_fileset(), node->enrname);
+		scanstate->tupdesc = BuildDescFromLists(rte->eref->colnames,
+												rte->coltypes, rte->coltypmods,
+												rte->colcollations);
+		scanstate->reader = CataloglessOpenScan(rte, estate->es_query_cxt);
 	}
 	else
-		reldata = enr->reldata;
+	{
+		EphemeralNamedRelation enr;
+		void	   *reldata;
 
-	scanstate->tupdesc = ENRMetadataGetTupDesc(&(enr->md));
-	scanstate->relation = (Tuplestorestate *) reldata;
+		enr = get_ENR(estate->es_queryEnv, node->enrname);
+		if (!enr)
+			elog(ERROR, "executor could not find named tuplestore \"%s\"",
+				 node->enrname);
+		/* reldata is NULL means tuplestore is persistent, need to be read. */
+		if (enr->reldata == NULL)
+		{
+			reldata = (void*)tuplestore_open_shared_noerror(get_shareinput_fileset(), node->enrname);
+		}
+		else
+			reldata = enr->reldata;
+
+		scanstate->tupdesc = ENRMetadataGetTupDesc(&(enr->md));
+		scanstate->relation = (Tuplestorestate *) reldata;
+	}
 
 	if (scanstate->relation)
 	{
@@ -189,6 +204,8 @@ ExecEndNamedTuplestoreScan(NamedTuplestoreScanState *node)
 		ExecClearTuple(node->ss.ps.ps_ResultTupleSlot);
 	ExecClearTuple(node->ss.ss_ScanTupleSlot);
 
+	if (node->reader)
+		CataloglessRewind(node->reader);
 	if (ts && !tuplestore_in_memory(ts))
 	{
 		tuplestore_end(ts);
@@ -214,6 +231,8 @@ ExecReScanNamedTuplestoreScan(NamedTuplestoreScanState *node)
 	/*
 	 * Rewind my own pointer.
 	 */
+	if (node->reader)
+		CataloglessRewind(node->reader);
 	if (!tuplestorestate)
 		return;
 	tuplestore_select_read_pointer(tuplestorestate, node->readptr);
