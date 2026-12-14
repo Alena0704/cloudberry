@@ -82,6 +82,39 @@ and Cloudberry resets the distributed session, its temporary results are lost
 as well. With connection pooling, use session affinity and clear temporary
 objects before reusing a backend for another client.
 
+## Name resolution and IF NOT EXISTS
+
+`CREATE TEMP TABLE` checks the session's temporary schema. An existing
+`public.stage` does not prevent creation of a temporary `stage`. If the
+temporary name is already taken by a catalogless table or an ordinary
+relation, `IF NOT EXISTS` emits a notice and keeps the original object,
+columns and rows. A skipped `CREATE TABLE AS` does not execute its source
+query. Without `IF NOT EXISTS`, the duplicate name raises SQLSTATE `42P07`.
+When the extension skips a CTAS under `EXPLAIN`, it returns zero plan rows
+even in structured formats such as JSON.
+
+In this Cloudberry version, `CREATE TABLE IF NOT EXISTS ... AS SELECT ...`
+uses the default distribution rules. The parser rejects a trailing
+`DISTRIBUTED BY` in this form, including for ordinary tables.
+
+With the default search path, `FROM stage` reads the temporary table.
+With `search_path = public, pg_temp`, it reads `public.stage` first if
+that table exists. Use `pg_temp.stage` or `public.stage` to choose explicitly.
+
+**A catalogless table has no relation OID.** Both `regclass` and
+`to_regclass()` search the catalogs. Assuming the default search path and
+a catalogless `stage`, the following lookups can differ from `FROM stage`.
+
+| Expression | With a permanent `public.stage` | With no matching catalog relation |
+| --- | --- | --- |
+| `'stage'::regclass` | OID of `public.stage` | Error `42P01` |
+| `to_regclass('stage')` | OID of `public.stage` | `NULL` |
+| `'pg_temp.stage'::regclass` | Error `42P01` | Error `42P01` |
+| `to_regclass('pg_temp.stage')` | `NULL` | `NULL` |
+
+Use `CREATE TEMP TABLE IF NOT EXISTS` for conditional creation. Testing
+`to_regclass()` first can miss a catalogless table or find a permanent one.
+
 ## Storage and visibility
 
 The coordinator remembers the visible identity and row descriptor in memory.
