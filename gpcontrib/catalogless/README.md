@@ -173,3 +173,26 @@ To check interaction with Anser, use a three-segment cluster with
 Run `psql -X -f gpcontrib/catalogless/test/anser.sql` in a database with
 the extension installed. The test checks the plan and match counts for a
 skewed join, CTAS and INSERT. Repeat with the preload order reversed.
+
+## Stream benchmark
+
+On a disposable, preloaded cluster, use a database with the extension
+installed and a role allowed to enable it. The script uses psycopg2 and
+the usual libpq environment variables.
+
+```sh
+python3 gpcontrib/catalogless/test/stream.py --repeats 7 > samples.json
+```
+
+The script measures client wall time in milliseconds, including dispatch and
+commit. It verifies results, discards one warmup, rotates the operation order
+and prints medians to stderr. JSON contains the individual samples. It times
+aggregates, CTAS from a heap, CTAS with a projection and a copy from another
+catalogless result. Source setup and DROP are outside the measured interval.
+
+Each active stream has a buffer of `BLCKSZ` bytes by default. To compare
+32, 128, 256 and 1024 KiB, rebuild the module from clean objects for each
+size using `COPT=-DCATALOGLESS_BUFFER_SIZE=131072` for 128 KiB, for example.
+Install the same build on all nodes and restart the test cluster between
+runs. Keep the datasets and server settings fixed and repeat in reverse
+order to check for drift.
