@@ -16,6 +16,7 @@
  */
 
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include "access/htup_details.h"
 #include "access/nbtree.h"
@@ -282,6 +283,8 @@ setTargetTable(ParseState *pstate, RangeVar *relation,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
 						relation->relname)));
+
+	CataloglessCheckTarget(pstate, relation);
 
 	/* Close old target; this could only happen for multi-action rules */
 	if (pstate->p_target_relation != NULL)
@@ -1230,19 +1233,12 @@ getNSItemForSpecialRelationTypes(ParseState *pstate, RangeVar *rv)
 	CommonTableExpr *cte;
 	Index		levelsup;
 
-	/*
-	 * if it is a qualified name, it can't be a CTE or tuplestore reference
-	 */
-	if (rv->schemaname)
-		return NULL;
-
-	cte = scanNameSpaceForCTE(pstate, rv->relname, &levelsup);
+	/* Session ENRs can also be qualified with the temporary namespace. */
+	cte = rv->schemaname ? NULL : scanNameSpaceForCTE(pstate, rv->relname, &levelsup);
 	if (cte)
 		nsitem = addRangeTableEntryForCTE(pstate, cte, levelsup, rv, true);
-	else if (scanNameSpaceForENR(pstate, rv->relname))
-		nsitem = addRangeTableEntryForENR(pstate, rv, true);
 	else
-		nsitem = NULL;
+		nsitem = addRangeTableEntryForENR(pstate, rv, true);
 
 	return nsitem;
 }

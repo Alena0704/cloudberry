@@ -25,6 +25,7 @@
  */
 
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include "access/sysattr.h"
 #include "catalog/pg_am.h"
@@ -724,6 +725,16 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 	ListCell   *lc;
 	bool		isOnConflictUpdate;
 	AclMode		targetPerms;
+
+	/* A query-local transition table is read-only and takes precedence. */
+	if (stmt->relation->schemaname ||
+		!scanNameSpaceForENR(pstate, stmt->relation->relname))
+	{
+		Query	   *append = CataloglessInsert(pstate, stmt);
+
+		if (append)
+			return append;
+	}
 
 	/* There can't be any outer WITH to worry about */
 	Assert(pstate->p_ctenamespace == NIL);
@@ -3545,6 +3556,11 @@ transformCreateTableAsStmt(ParseState *pstate, CreateTableAsStmt *stmt)
 	/* additional work needed for CREATE MATERIALIZED VIEW */
 	if (stmt->objtype == OBJECT_MATVIEW)
 	{
+		if (CataloglessHasQuery(query))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("catalog objects cannot reference catalogless temp tables")));
+
 		/*
 		 * Prohibit a data-modifying CTE in the query used to create a
 		 * materialized view. It's not sufficiently clear what the user would

@@ -15,6 +15,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "commands/catalogless.h"
 
 #include <ctype.h>
 
@@ -2656,33 +2657,32 @@ addRangeTableEntryForCTE(ParseState *pstate,
 }
 
 /*
- * Add an entry for an ephemeral named relation reference to the pstate's
- * range table (p_rtable).
- * Then, construct and return a ParseNamespaceItem for the new RTE.
- *
- * It is expected that the RangeVar, which up until now is only known to be an
- * ephemeral named relation, will (in conjunction with the QueryEnvironment in
- * the ParseState), create a RangeTblEntry for a specific *kind* of ephemeral
- * named relation, based on enrtype.
- *
- * This is much like addRangeTableEntry() except that it makes an RTE for an
- * ephemeral named relation.
+ * Build a range table entry and namespace item for a query-local or session
+ * ENR. Return NULL on a miss so the caller can continue with catalog lookup.
  */
 ParseNamespaceItem *
 addRangeTableEntryForENR(ParseState *pstate,
 						 RangeVar *rv,
 						 bool inFromCl)
 {
-	RangeTblEntry *rte = makeNode(RangeTblEntry);
+	RangeTblEntry *rte;
 	Alias	   *alias = rv->alias;
 	char	   *refname = alias ? alias->aliasname : rv->relname;
 	EphemeralNamedRelationMetadata enrmd;
+	int32		cataloglessId = 0;
 	TupleDesc	tupdesc;
 	int			attno;
 
 	Assert(pstate != NULL);
-	enrmd = get_visible_ENR(pstate, rv->relname);
-	Assert(enrmd != NULL);
+	enrmd = rv->schemaname ? NULL : get_visible_ENR(pstate, rv->relname);
+	if (!enrmd)
+		enrmd = CataloglessResolveENR(pstate, rv, &cataloglessId);
+	if (!enrmd)
+		return NULL;
+	rte = makeNode(RangeTblEntry);
+	rte->cataloglessId = cataloglessId;
+	if (cataloglessId)
+		rte->alias = alias;
 
 	switch (enrmd->enrtype)
 	{
@@ -2709,8 +2709,8 @@ addRangeTableEntryForENR(ParseState *pstate,
 	rte->eref = makeAlias(refname, NIL);
 	buildRelationAliases(tupdesc, alias, rte->eref);
 
-	/* Record additional data for ENR, including column type info */
-	rte->enrname = enrmd->name;
+	/* A cached query can outlive the binding it was parsed with. */
+	rte->enrname = pstrdup(enrmd->name);
 	rte->enrtuples = enrmd->enrtuples;
 	rte->coltypes = NIL;
 	rte->coltypmods = NIL;
