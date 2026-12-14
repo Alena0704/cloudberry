@@ -27,6 +27,15 @@ typedef void (*post_parse_analyze_hook_type) (ParseState *pstate,
 											  JumbleState *jstate);
 extern PGDLLIMPORT post_parse_analyze_hook_type post_parse_analyze_hook;
 
+/*
+ * Return a transformed query, or NULL for normal processing.  Called also for
+ * nested statements (CTEs, rules and SQL bodies).  A provider must respect
+ * stmt_requires_parse_analysis() and analyze_requires_snapshot(), check the
+ * surrounding context, and copy any raw tree it rewrites before re-entry.
+ */
+typedef Query *(*transform_stmt_hook_type) (ParseState *pstate, Node *parseTree);
+extern PGDLLIMPORT transform_stmt_hook_type transform_stmt_hook;
+
 
 extern Query *parse_analyze_fixedparams(RawStmt *parseTree, const char *sourceText,
 										const Oid *paramTypes, int numParams, QueryEnvironment *queryEnv);
