@@ -193,7 +193,7 @@ unregister_ENR(QueryEnvironment *queryEnv, const char *name)
 
 	match = get_ENR(queryEnv, name);
 	if (match)
-		queryEnv->namedRelList = list_delete(queryEnv->namedRelList, match);
+		queryEnv->namedRelList = list_delete_ptr(queryEnv->namedRelList, match);
 }
 
 /*
