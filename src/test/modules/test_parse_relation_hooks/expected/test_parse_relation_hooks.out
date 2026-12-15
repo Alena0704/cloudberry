@@ -1,0 +1,165 @@
+LOAD 'test_parse_relation_hooks';
+CREATE FUNCTION test_set_provider(writable boolean, enabled boolean)
+RETURNS void AS '$libdir/test_parse_relation_hooks', 'test_set_provider'
+LANGUAGE C STRICT;
+CREATE FUNCTION test_parse_enr(text)
+RETURNS boolean AS '$libdir/test_parse_relation_hooks', 'test_parse_enr'
+LANGUAGE C STRICT;
+CREATE TABLE public.pr_shared(i int) DISTRIBUTED BY (i);
+CREATE TABLE public.pr_read(i int) DISTRIBUTED BY (i);
+CREATE TABLE public.pr_write(i int) DISTRIBUTED BY (i);
+INSERT INTO public.pr_shared VALUES (1);
+INSERT INTO public.pr_read VALUES (2);
+INSERT INTO public.pr_write VALUES (3);
+-- Only the read-only provider is registered. Never write the hidden table.
+PREPARE pr_plan AS SELECT * FROM pr_shared ORDER BY i;
+EXECUTE pr_plan;
+ i 
+---
+ 2
+(1 row)
+
+INSERT INTO pr_shared VALUES (10);
+ERROR:  cannot modify relation "pr_shared" provided by an extension
+LINE 1: INSERT INTO pr_shared VALUES (10);
+                    ^
+-- The most recent provider owns both reads and writes.
+SELECT test_set_provider(true, true);
+ test_set_provider 
+-------------------
+ 
+(1 row)
+
+EXECUTE pr_plan;
+ i 
+---
+ 3
+(1 row)
+
+WITH pr_shared AS (SELECT 4 AS i)
+INSERT INTO pr_shared SELECT i FROM pr_shared;
+EXECUTE pr_plan;
+ i 
+---
+ 3
+ 4
+(2 rows)
+
+WITH pr_shared AS (SELECT 5 AS i) SELECT * FROM pr_shared;
+ i 
+---
+ 5
+(1 row)
+
+SELECT test_parse_enr('SELECT * FROM pr_shared') AS enr_wins;
+ enr_wins 
+----------
+ t
+(1 row)
+
+SELECT test_parse_enr('INSERT INTO pr_shared VALUES (11)');
+ERROR:  relation "pr_shared" cannot be the target of a modifying statement
+SELECT test_parse_enr('DELETE FROM pr_shared');
+ERROR:  relation "pr_shared" cannot be the target of a modifying statement
+SELECT * FROM gp_dist_random('pr_probe');
+ERROR:  GP_DIST_RANDOM requires a catalog relation
+LINE 1: SELECT * FROM gp_dist_random('pr_probe');
+                                     ^
+DETAIL:  Relation "pr_probe" is provided by an extension.
+HINT:  Specify the schema of the intended catalog relation.
+SELECT * FROM gp_dist_random('public.pr_shared');
+ i 
+---
+ 1
+(1 row)
+
+-- Re-register the reader last. A missing INSERT method on a claimed
+-- name must not delegate to the writer. Declining a name must delegate.
+SELECT test_set_provider(false, false);
+ test_set_provider 
+-------------------
+ 
+(1 row)
+
+SELECT test_set_provider(false, true);
+ test_set_provider 
+-------------------
+ 
+(1 row)
+
+EXECUTE pr_plan;
+ i 
+---
+ 2
+(1 row)
+
+INSERT INTO pr_shared VALUES (12);
+ERROR:  cannot modify relation "pr_shared" provided by an extension
+LINE 1: INSERT INTO pr_shared VALUES (12);
+                    ^
+INSERT INTO pr_append VALUES (6);
+SELECT pr_append.i FROM pr_append ORDER BY i;
+ i 
+---
+ 3
+ 4
+ 6
+(3 rows)
+
+UPDATE pr_shared SET i = 13;
+ERROR:  cannot modify relation "pr_shared" provided by an extension
+LINE 1: UPDATE pr_shared SET i = 13;
+               ^
+DELETE FROM pr_shared;
+ERROR:  cannot modify relation "pr_shared" provided by an extension
+LINE 1: DELETE FROM pr_shared;
+                    ^
+MERGE INTO pr_shared p USING public.pr_read r ON p.i = r.i
+  WHEN MATCHED THEN DELETE;
+ERROR:  cannot modify relation "pr_shared" provided by an extension
+LINE 1: MERGE INTO pr_shared p USING public.pr_read r ON p.i = r.i
+                   ^
+SELECT * FROM public.pr_shared;
+ i 
+---
+ 1
+(1 row)
+
+SELECT * FROM public.pr_write ORDER BY i;
+ i 
+---
+ 3
+ 4
+ 6
+(3 rows)
+
+-- Both remove operations must invalidate the name in the prepared query.
+SELECT test_set_provider(false, false);
+ test_set_provider 
+-------------------
+ 
+(1 row)
+
+EXECUTE pr_plan;
+ i 
+---
+ 3
+ 4
+ 6
+(3 rows)
+
+SELECT test_set_provider(true, false);
+ test_set_provider 
+-------------------
+ 
+(1 row)
+
+EXECUTE pr_plan;
+ i 
+---
+ 1
+(1 row)
+
+DEALLOCATE pr_plan;
+DROP TABLE public.pr_shared, public.pr_read, public.pr_write;
+DROP FUNCTION test_set_provider(boolean, boolean), test_parse_enr(text);
