@@ -43,15 +43,15 @@ BEGIN;
 CREATE TEMP TABLE stage WITH (catalogless) AS
 SELECT g AS id, g % 13 AS k FROM generate_series(1,10000) g
 DISTRIBUTED BY (id);
-INSERT INTO stage VALUES (10001, 4), (10002, 5);
-INSERT INTO stage SELECT id + 10002, k FROM stage WHERE id <= 100;
 SELECT k, count(*) FROM stage GROUP BY k ORDER BY k;
 COMMIT;
-SELECT count(*) FROM stage; -- 10102
+SELECT count(*) FROM stage; -- 10000
 DROP TABLE stage;
 ```
 
-The default is `ON COMMIT PRESERVE ROWS`, including in autocommit.
+The result is read-only. To build the next stage, create a new table
+with CTAS using the first result as a source. The default is
+`ON COMMIT PRESERVE ROWS`, including in autocommit.
 See the [lifetime rules](../gpcontrib/catalogless/README.md#lifetime) for
 `ON COMMIT DELETE ROWS`, `ON COMMIT DROP`, rollback and DISCARD.
 `WITH (catalogless=false)` follows the ordinary TEMP path.
@@ -77,8 +77,8 @@ callers create independent `ParseState` objects. A backend registry lets
 each caller see the same session names. An extension registers its
 `ParseRelationHooks` with `register_parse_relation_hooks`. The backend
 checks the structure size and tries the newest registration first. The
-first resolver that claims a name owns both reads and writes. Callbacks
-must leave the registry unchanged.
+first resolver that claims a name wins. Callbacks must leave the registry
+unchanged.
 
 Providers must invalidate cached queries with `ResetPlanCache()` when
 bindings change. Replacing a table reference can remove the dependency
@@ -95,11 +95,11 @@ matters for functions that put `pg_temp` last in their search path.
   just like a function in SQL. It handles joins, nested queries, CTE scopes
   and aliases. The extension leaves the original tree intact for reanalysis.
 * For a DML target, a local ENR takes precedence. A CTE can hide the
-  source while the target remains writable. The parser probes the same
-  `resolveFrom` method with a null output pointer. Only the matching
-  provider's optional `transformInsert` can accept an INSERT. It returns
-  a complete analyzed query. The parser rejects other writes to claimed
-  names before opening a catalog table.
+  source but cannot hide the target. For every target, `setTargetTable`
+  calls `resolveFrom` with a null output pointer. If a provider claims
+  the name, analysis fails before opening a catalog table. This protects
+  a permanent table even when an INSERT was prepared before a catalogless
+  table took its name.
 * Catalogless checks for row locks on named references in `resolveFrom`.
   The parser retains its normal treatment of explicit functions in FROM.
   An implicit locking clause skips a direct call to the marker.
@@ -150,9 +150,9 @@ in ORCA's projections and filters to its tuple slot. Join order, Motions
 and slice assignments stay intact. If a scan cannot be mapped, the
 extension discards the candidate and replans the original query once
 with the PostgreSQL planner. No tuples have been read or written at this
-point. The same CataloglessWrite wraps the planned CTAS source for
-creation and append. Replicated and partial policies use the PostgreSQL
-planner, as do reads with a pre-1.4 marker.
+point. CataloglessWrite wraps the planned CTAS source. Replicated and
+partial policies use the PostgreSQL planner, as do reads with a pre-1.4
+marker.
 
 A hash key depends on the table ID in the call. The same function can
 read tables with different distribution keys, so a catalog declaration
@@ -168,17 +168,9 @@ reads and writes so other hooks see all participating segments.
 The executor checks the identity and role again before dispatch. CREATE and
 DROP reset the plan cache so reanalysis starts from the original SQL tree.
 
-INSERT uses a CreateTableAsStmt with an internal analyzed option. This keeps
-the source query visible to dependency tracking, locking and resource queues.
-The extension handles SQL PREPARE and intercepts the write before ordinary DDL
-execution. EXPLAIN shows the source plan. EXPLAIN ANALYZE for a write is
-rejected. The source of a prepared INSERT is planned at each execution.
-
-A client receives `INSERT 0 n`. Inside SPI the extension completes the CTAS
-with the SELECT tag so `GET DIAGNOSTICS n = ROW_COUNT` reports the number of
-rows. **FOUND keeps its previous value**, including for an empty INSERT.
-Use ROW_COUNT in PL/pgSQL. In the extended protocol, logging can classify
-the analyzed command as DDL.
+The utility hook plans the CTAS source and attaches a CataloglessWrite node.
+EXPLAIN shows the source plan without registering a target.
+EXPLAIN ANALYZE rejects a catalogless CTAS.
 
 The utility hook checks destructive commands and the actual creation
 namespace for collisions, including when pg_temp leads the search path.
@@ -205,27 +197,24 @@ number to a local path. Only the writer removes files and directory entries.
 See [storage and visibility](../gpcontrib/catalogless/README.md#storage-and-visibility)
 for tablespace selection, capacity and accounting across commits.
 
-### Sharing a published prefix
+### Reading an immutable result
 
 A version word starts the stream. Each row contains a length and a flattened
-MinimalTuple body without leading alignment padding. The writer appends a
-zero-length marker for every command, including an empty append, and flushes
-the last buffer before publishing the new batch count. Reads and writes stop
-at component boundaries and continue in the next file.
+MinimalTuple body without leading alignment padding. The writer flushes
+a zero-length end marker before publishing the result. Reads and writes
+stop at component boundaries and continue in the next file.
 
-Each reader opens independent read-only handles. ExecutorStart captures the
-visible batch count before dispatch. A scan stops after that many markers,
-even if its buffer contains later bytes. This keeps a cursor or a self-insert
-on the same prefix. A held cursor materializes its remaining rows at commit.
+Each reader opens independent read-only handles. Before dispatch,
+ExecutorStart checks the identity and updates the empty-result flag in
+a copy of the plan. This lets a prepared query skip files released by
+ON COMMIT DELETE ROWS. A held cursor materializes its remaining rows at
+commit.
 
 ### Rollback and cleanup
 
-The registry tracks the committed row count, batch count and local byte
-offset. The first change at a savepoint saves another such position.
-Rollback discards newly created results, restores hidden names and truncates
-appends to the saved positions. If truncation fails, the writer rejects
-further appends with SQLSTATE 55000. Drop and recreate the result to resume
-writing.
+The registry records which identities existed at transaction start
+and at the first change in each savepoint. Rollback discards newly
+created results and restores hidden names. The original files stay intact.
 
 During distributed two-phase commit a writer retains undo across PREPARE.
 The command finishing the prepared transaction can fail after the commit has
@@ -267,9 +256,8 @@ match of session ID and name can block a reference.
 
 The registry is private to `parse_relation.c`. Its API is declared in
 `parser/parse_relation.h`. The parser resolves FROM items
-and checks non-INSERT targets in `parse_clause.c`. It handles INSERT in
-`analyze.c` before processing WITH. The planner sees
-an ordinary `RTE_FUNCTION` and needs no new relation kind or path handling.
+and checks all modification targets in `parse_clause.c`. The planner sees an
+ordinary `RTE_FUNCTION` and needs no new relation kind or path handling.
 The MPP plan mutator in cdbplan.c copies CustomScan children and private
 data. In fd.c, FileWrite releases unused workfile reservations immediately
 after a short or failed write. A successful shrink in FileTruncate releases
@@ -277,13 +265,12 @@ the discarded bytes. The module uses existing file interfaces.
 
 The registry accepts up to 1,024 entries per session, including hidden
 drops. Eight sessions at this bound could exhaust a segment's default pool
-of 8,192 workfile sets. Session-local result IDs and the batch count of
-each stream are signed 32-bit integers.
+of 8,192 workfile sets. Session-local result IDs are signed
+32-bit integers.
 
 Use built-in non-composite columns, built-in collations and distribution
-operator classes. UPDATE, DELETE and MERGE targets, indexes, statistics,
-row locking, RETURNING, ON CONFLICT, data-modifying CTEs in an append,
-WITH NO DATA and CTAS AS EXECUTE are unsupported.
+operator classes. INSERT, UPDATE, DELETE and MERGE targets, indexes,
+statistics, row locking, WITH NO DATA and CTAS AS EXECUTE are unsupported.
 
 ## Focused regression tests
 

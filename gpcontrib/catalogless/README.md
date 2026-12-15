@@ -23,7 +23,7 @@ in the target database. The server must include the relation hook registry
 (`register_parse_relation_hooks`), support for fixed-location table functions
 in both planners and the MPP plan and workfile fixes.
 Build and install the server and module together on every node. Rebuild any
-other relation providers for the new resolver and optional INSERT callback.
+other relation providers against the updated parser header.
 
 To upgrade from versions 1.0 through 1.3, install the new binaries and SQL
 scripts on all nodes, restart the cluster and run the following command in
@@ -38,6 +38,15 @@ Before the SQL upgrade, reads using the old `EXECUTE ON ANY` declaration
 continue to use the PostgreSQL planner.
 
 ## Lifetime
+
+A catalogless table is a **read-only result**. Supply all its rows in
+`CREATE TEMP TABLE ... WITH (catalogless) AS SELECT ...` (CTAS). To process
+data in stages, create another result from the previous one. You can also
+use it as the source of an `INSERT` into an ordinary table.
+
+An `INSERT`, `UPDATE`, `DELETE` or `MERGE` targeting a catalogless name
+fails with SQLSTATE `0A000`. This includes prepared statements. If a
+permanent table has the same name, qualify it explicitly to write to it.
 
 A superuser can enable creation with `SET catalogless.enable = on`. Disabling
 creation leaves existing results accessible. A CTAS with `WITH (catalogless)`
@@ -60,8 +69,9 @@ SELECT i AS id FROM generate_series(1, 3) i DISTRIBUTED BY (id);
 SELECT count(*) FROM stage;  -- 3
 
 BEGIN;
-INSERT INTO stage SELECT id + 3 FROM stage;
-SELECT count(*) FROM stage;  -- 6
+CREATE TEMP TABLE next_stage WITH (catalogless) AS
+SELECT id + 3 AS id FROM stage DISTRIBUTED BY (id);
+SELECT * FROM next_stage ORDER BY id;  -- 4, 5, 6
 ROLLBACK;
 SELECT count(*) FROM stage;  -- 3
 
@@ -79,13 +89,13 @@ DROP TABLE stage, scratch;
 | Action | After a successful commit |
 | --- | --- |
 | Omitted or `ON COMMIT PRESERVE ROWS` | Keep the name, columns, distribution and rows in this session |
-| `ON COMMIT DELETE ROWS` | Keep the name, columns and distribution. Release the workfiles. The next INSERT creates fresh files |
+| `ON COMMIT DELETE ROWS` | Release the files and keep an empty, read-only table. Drop and recreate it to load new data |
 | `ON COMMIT DROP` | Release the entire result. With autocommit this happens when CREATE finishes |
 
-A rollback removes new results, restores dropped names and discards appends
-since the last commit. Rolling back to a savepoint restores the state at
-that savepoint. Dropping a previously committed result retains its disk
-charges until the transaction commits because rollback can restore it.
+A rollback removes new results and restores dropped names. Rolling back to
+a savepoint restores the state at that savepoint. Dropping a previously
+committed result retains its disk charges until the transaction commits
+because rollback can restore it.
 
 `DISCARD TEMP` clears the session's results and supports rollback. The
 coordinator rejects it before dispatch if a cursor is still reading a
@@ -159,7 +169,7 @@ catalogless table, `gp_dist_random('stage')` raises an error. Specify
 segments, or use `FROM stage` to read the catalogless table.
 
 Use `SELECT catalogless.table_size('pg_temp.stage')` to get the total size in
-bytes of the table's workfiles, including headers, command markers and each
+bytes of the table's workfiles, including headers, end markers and each
 physical copy of replicated data. For readable units use
 `SELECT pg_size_pretty(catalogless.table_size('stage'))`. The function
 resolves the name in this session and checks ownership. It raises an error
@@ -177,14 +187,13 @@ The coordinator remembers the visible identity and row descriptor in memory.
 A writer on each participating segment owns one stream of inter-transaction
 temporary files. Each physical component is at most 1 GiB. Writers register
 all components in one workfile set. The file layer keeps the bytes charged
-across commits until truncation or close. Inter-transaction files use the
+across commits until the files close. Inter-transaction files use the
 database's default tablespace. The usual `temp_file_limit` and Cloudberry
 workfile limits apply.
 
-On each segment, the workfile set retains the `gp_command_count` of the
-command that created it. This is the CTAS or the first INSERT after
-`ON COMMIT DELETE ROWS`. With `ON COMMIT PRESERVE ROWS`, later INSERTs in
-other transactions count toward the same `gp_workfile_limit_per_query` budget.
+On each segment, the workfile set belongs to the command that created
+the files. A failed CTAS releases its own files and leaves previously
+committed results charged.
 
 Each segment also tracks visible catalogless names by session. This separate
 directory has `gp_workfile_max_entries` slots. A name keeps its slot while
@@ -196,16 +205,15 @@ The extension reserves a shared path directory at startup on each instance,
 sized for `gp_workfile_max_entries` components. Each key contains the session
 ID, result ID and component number. Reader processes open the matching paths
 read-only and close their own handles. Only the writer removes components.
-A command flushes the last marker before publishing its batch count. A scan
-reads exactly the batches visible at executor startup, including for a
-cursor or an INSERT that reads its own target.
+The writer flushes the end marker before publishing the result. A cursor
+pins that version of the table until it closes or materializes its rows.
 
 ### Row storage and memory
 
 The version 1 stream starts with a version word. Each row has a length and
 the body of a flattened MinimalTuple with its leading padding omitted.
-A zero length ends one SQL command, even when it produced no rows. Rows can
-span I/O buffers and file components. Neither boundary changes `nbatches`.
+A zero length ends the stream, even when the CTAS produced no rows.
+Rows can span I/O buffers and file components.
 
 The scan slot borrows aligned, query-owned memory until the next clear.
 Whole-row references use the same storage for the composite Datum and its
@@ -223,28 +231,25 @@ workfile limits. The compact layout also wrote wide rows faster in the
 
 ### Transaction boundaries
 
-Each result remembers the committed batch count, row count and local byte
-offset. A savepoint saves the same information on first modification.
-During distributed two-phase commit, writer processes keep the old position
+The registry records whether an identity existed at transaction start
+and at the first change in each savepoint. Rollback restores the previous
+name binding. During distributed two-phase commit, writers retain the files
 until the prepared transaction's outcome is known. Even if the command
 finishing that transaction fails, the writer follows the recorded status
 of the prepared transaction. Cloudberry rejects user-issued
 `PREPARE TRANSACTION` on the coordinator before the extension callback.
 
-A failed tail truncation prevents further appends on that writer. Drop and
-recreate the result to resume writing.
-
 The session registry allows up to 1,024 identities including hidden entries
 retained for rollback. Results have no relation OID or per-result catalog
 dependencies. Use built-in non-composite columns, built-in collations and
-built-in distribution operator classes. Supported operations include SELECT,
-append-only INSERT and DROP TABLE.
+built-in distribution operator classes. Use SELECT to read a result and
+DROP TABLE to release it.
 
 ## Choosing the optimizer
 
-With `optimizer = on`, GPORCA can plan SELECT, CTAS and INSERT sources for
-hash-distributed and randomly distributed results on all segments. CTAS and
-INSERT use the server's CTAS planning path and honor `optimizer_enable_ctas`.
+With `optimizer = on`, GPORCA can plan SELECT and CTAS sources for
+hash-distributed and randomly distributed results on all segments.
+CTAS honors `optimizer_enable_ctas`.
 Run this example on a cluster built with ORCA.
 
 ```sql
@@ -269,7 +274,7 @@ descriptor, it replans the original query once with the PostgreSQL planner
 before execution. Enable `optimizer_trace_fallback` for diagnostics. Invalid
 marker calls and access violations still raise errors.
 
-Both paths use the same files, batch boundaries and transaction rules.
+Both paths use the same files and transaction rules.
 Catalogless disables direct dispatch during planning of reads and
 writes so other hooks see all participating segments. For example, Anser
 uses this set to count the producers of a runtime filter.
@@ -281,10 +286,10 @@ cluster with the usual regression modules installed. The session test covers
 autocommit, prepared statements, savepoints, full rollback, all three commit
 actions, held cursors across commit, DISCARD with a live reader and rejection
 of user-issued PREPARE TRANSACTION. The workfile test checks retained byte
-charges and rollback after failed appends. The relation test exercises
-CTE shadowing, qualified names, MERGE, prepared INSERT after recreation
+charges and cleanup after failed CTAS. The relation test exercises
+CTE shadowing, qualified names, MERGE, prepared SELECT after recreation
 and direct marker calls in stored definitions. The ORCA test checks actual
-plans, joins, projections during append, cached reads and savepoint rollback.
+plans, joins, CTAS projections, cached reads and savepoint rollback.
 
 Run `make -C src/test/modules/test_parse_relation_hooks install installcheck`
 to test two relation providers on a development cluster without catalogless.
@@ -299,7 +304,7 @@ To check interaction with Anser, use a three-segment cluster with
 `anser.enable = on` and preload `anser` before `catalogless` on all nodes.
 Run `psql -X -f gpcontrib/catalogless/test/anser.sql` in a database with
 the extension installed. The test checks the plan and match counts for a
-skewed join, CTAS and INSERT. Repeat with the preload order reversed.
+skewed join and CTAS. Repeat with the preload order reversed.
 
 ## Stream benchmark
 
