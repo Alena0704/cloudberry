@@ -60,6 +60,7 @@
 #include "utils/regproc.h"
 #include "utils/syscache.h"
 
+const ParseRelationHooks *parse_relation_hooks = NULL;
 parse_relation_hook_type parse_relation_hook = NULL;
 
 static int	extractRemainingColumns(ParseState *pstate,
@@ -1286,14 +1287,19 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 		/* Check if it's a CTE or tuplestore reference */
 		nsitem = getNSItemForSpecialRelationTypes(pstate, rv);
 
-		if (!nsitem && parse_relation_hook)
+		if (!nsitem)
 		{
-			Node	   *replacement = parse_relation_hook(pstate, rv, CMD_SELECT, NULL);
+			Node	   *replacement = NULL;
+
+			if (parse_relation_hooks && parse_relation_hooks->transformFrom)
+				replacement = parse_relation_hooks->transformFrom(pstate, rv);
+			else if (parse_relation_hook)
+				replacement = parse_relation_hook(pstate, rv, CMD_SELECT, NULL);
 
 			if (replacement)
 			{
 				if (replacement == n || IsA(replacement, Query))
-					elog(ERROR, "parse_relation_hook returned an invalid FROM item");
+					elog(ERROR, "parse_relation_hooks returned an invalid FROM item");
 				return transformFromClauseItem(pstate, replacement, top_nsitem, namespace);
 			}
 		}

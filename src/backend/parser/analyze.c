@@ -419,16 +419,19 @@ static Query *
 transformRelationTarget(ParseState *pstate, Node *stmt, RangeVar *target,
 						CmdType command)
 {
-	Node	   *replacement;
+	Query	   *replacement;
 
-	if (!parse_relation_hook ||
-		(!target->schemaname && scanNameSpaceForENR(pstate, target->relname)))
+	if (!target->schemaname && scanNameSpaceForENR(pstate, target->relname))
 		return NULL;
-
-	replacement = parse_relation_hook(pstate, target, command, stmt);
+	if (parse_relation_hooks && parse_relation_hooks->transformTarget)
+		replacement = parse_relation_hooks->transformTarget(pstate, target, command, stmt);
+	else if (parse_relation_hook)
+		replacement = (Query *) parse_relation_hook(pstate, target, command, stmt);
+	else
+		return NULL;
 	if (replacement && !IsA(replacement, Query))
-		elog(ERROR, "parse_relation_hook did not return a Query for a target");
-	return (Query *) replacement;
+		elog(ERROR, "parse_relation_hooks did not return a Query for a target");
+	return replacement;
 }
 
 /*
@@ -3934,8 +3937,13 @@ transformLockingClause(ParseState *pstate, Query *qry, LockingClause *lc,
 					transformLockingClause(pstate, rte->subquery,
 										   allrels, true);
 					break;
+				case RTE_FUNCTION:
+					/* No row mark survives for a function.  Check it here. */
+					if (parse_relation_hooks && parse_relation_hooks->checkFunctionLock)
+						parse_relation_hooks->checkFunctionLock(pstate, rte, lc);
+					break;
 				default:
-					/* ignore JOIN, SPECIAL, FUNCTION, VALUES, CTE RTEs */
+					/* ignore JOIN, SPECIAL, VALUES, CTE RTEs */
 					break;
 			}
 		}

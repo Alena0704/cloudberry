@@ -17,17 +17,35 @@
 #include "parser/parse_node.h"
 
 /*
- * Resolve a relation before catalog lookup.  Do not modify rv or stmt.
- * Return NULL to continue normal analysis, or raise ERROR to reject it.
+ * One registration per extension.  All methods are optional.  Keep the
+ * previous pointer and delegate unhandled names and lock checks to it.
+ * The parser owns the inputs.  Never modify a cached statement in place.
  *
- * For FROM (CMD_SELECT, stmt == NULL), CTEs and ENRs have precedence.
- * Return a new raw FROM item, e.g. a RangeFunction.  Its relation
- * references go through this hook too, so avoid recursive substitutions.
+ * transformFrom runs after CTE and ENR resolution, before catalog lookup.
+ * Return a new raw FROM item (e.g. RangeFunction) or NULL to fall through.
+ * Avoid cycles since the parser analyzes the replacement recursively.
  *
- * For an INSERT, UPDATE, DELETE or MERGE target, stmt is the raw statement.
- * ENRs still take precedence.  Return an analyzed Query for the entire
- * statement, including its source, or decline as above.
+ * transformTarget runs before INSERT, UPDATE, DELETE or MERGE analysis.
+ * ENRs still take precedence.  Return NULL for normal analysis, or an
+ * analyzed Query for the whole command, including its source and WITH.
+ * Either method may raise ERROR to reject a reference.
+ *
+ * checkFunctionLock can reject a row lock that would otherwise be silently
+ * ignored for a function in FROM, including locks pushed into subqueries.
+ * Explicitly naming a function in FOR UPDATE OF is already an error.
  */
+typedef struct ParseRelationHooks
+{
+	Node	   *(*transformFrom) (ParseState *pstate, const RangeVar *rv);
+	Query	   *(*transformTarget) (ParseState *pstate, const RangeVar *rv,
+									CmdType command, const Node *stmt);
+	void		(*checkFunctionLock) (ParseState *pstate, const RangeTblEntry *rte,
+									  const LockingClause *clause);
+} ParseRelationHooks;
+
+extern PGDLLIMPORT const ParseRelationHooks *parse_relation_hooks;
+
+/* Retained until callers have moved to the typed interface. */
 typedef Node *(*parse_relation_hook_type) (ParseState *pstate,
 										   const RangeVar *rv,
 										   CmdType command, Node *stmt);
