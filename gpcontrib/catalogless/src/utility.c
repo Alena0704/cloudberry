@@ -41,6 +41,7 @@
 #include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
+#include "utils/regproc.h"
 #include "utils/resgroup.h"
 #include "utils/snapmgr.h"
 
@@ -257,6 +258,65 @@ catalogless_discard_internal(PG_FUNCTION_ARGS)
 	check_writer_command("catalogless_discard_internal");
 	TempResultDiscard();
 	PG_RETURN_VOID();
+}
+
+/* end spans all file components and advances only after the marker is flushed. */
+static int64
+local_table_size(const TempResultEntry *entry)
+{
+	if (entry->broken)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("cannot determine size of catalogless temp table \"%s\" after a storage error",
+							   entry->name)));
+	return entry->end;
+}
+
+PG_FUNCTION_INFO_V1(catalogless_table_size_internal);
+Datum
+catalogless_table_size_internal(PG_FUNCTION_ARGS)
+{
+	TempResultEntry *entry;
+
+	check_writer_command("catalogless_table_size_internal");
+	/* Dispatch reaches all primaries, including those outside the policy. */
+	if (GpIdentity.segindex >= PG_GETARG_INT32(2))
+		PG_RETURN_INT64(0);
+	entry = TempResultLookupId(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+							   PG_GETARG_INT32(1));
+	PG_RETURN_INT64(local_table_size(entry));
+}
+
+PG_FUNCTION_INFO_V1(catalogless_table_size);
+Datum
+catalogless_table_size(PG_FUNCTION_ARGS)
+{
+	char	   *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	RangeVar   *rv = makeRangeVarFromNameList(stringToQualifiedNameList(name, NULL));
+	TempResultEntry *entry;
+	char	   *sql;
+	int64		size;
+
+	if (Gp_role == GP_ROLE_EXECUTE)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("catalogless.table_size must be called on the coordinator")));
+
+	entry = TempResultResolve(rv);
+	if (!entry)
+		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_TABLE),
+						errmsg("catalogless temp table \"%s\" does not exist", name)));
+	TempResultCheckOwner(entry);
+	if (entry->creating || entry->writing)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_IN_USE),
+						errmsg("catalogless temp table \"%s\" is being written", entry->name)));
+	if (Gp_role == GP_ROLE_UTILITY)
+		PG_RETURN_INT64(local_table_size(entry));
+
+	/* Count every physical copy, including all replicas of a replicated table. */
+	sql = psprintf("SELECT catalogless.catalogless_table_size_internal(%s, %d, %d)",
+				   quote_literal_cstr(entry->name), entry->vid, entry->policy->numsegments);
+	size = get_size_from_segDBs(sql);
+	pfree(sql);
+	PG_RETURN_INT64(size);
 }
 
 static void
