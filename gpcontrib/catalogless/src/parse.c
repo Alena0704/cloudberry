@@ -107,29 +107,6 @@ CataloglessScanFunction(void)
 	return marker_oid;
 }
 
-bool
-CataloglessTempNamespaceFirst(const char *name)
-{
-	List	   *path = fetch_search_path(true);
-	ListCell   *lc;
-	bool		found = false;
-
-	foreach(lc, path)
-	{
-		Oid			namespace = lfirst_oid(lc);
-
-		if (isTempNamespace(namespace))
-		{
-			found = true;
-			break;
-		}
-		if (OidIsValid(get_relname_relid(name, namespace)))
-			break;
-	}
-	list_free(path);
-	return found;
-}
-
 /* Identify the marker even before the planner folds its arguments. */
 static bool
 is_scan_marker(Node *node)
@@ -221,7 +198,7 @@ resolve_from(ParseState *pstate, const RangeVar *rv, Node **replacement)
 	if (!entry)
 		return false;
 
-	/* gp_dist_random only asks whether the name hides a catalog relation. */
+	/* DML and gp_dist_random only need to know who owns the name. */
 	if (!replacement)
 		return true;
 
@@ -264,6 +241,7 @@ resolve_from(ParseState *pstate, const RangeVar *rv, Node **replacement)
 	return true;
 }
 
+#ifndef register_parse_relation_hooks
 /* Only a catalogless target can take over analysis of the entire command. */
 static Query *
 transform_target(ParseState *pstate, const RangeVar *rv,
@@ -275,7 +253,7 @@ transform_target(ParseState *pstate, const RangeVar *rv,
 		return NULL;
 
 	if (command == CMD_INSERT)
-		return CataloglessTransformInsert(pstate, (const InsertStmt *) stmt, entry);
+		return CataloglessTransformInsert(pstate, (const InsertStmt *) stmt);
 
 	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					errmsg("\"%s\" is a catalogless temp table", rv->relname),
@@ -305,13 +283,19 @@ check_function_lock(ParseState *pstate, const RangeTblEntry *rte,
 	}
 }
 
+#endif
+
 void
 CataloglessRegisterParser(void)
 {
 	static ParseRelationHooks hooks = {
 		.resolveFrom = resolve_from,
+#ifdef register_parse_relation_hooks
+		.transformInsert = CataloglessTransformInsert
+#else
 		.transformTarget = transform_target,
 		.checkFunctionLock = check_function_lock
+#endif
 	};
 
 	register_parse_relation_hooks(&hooks);

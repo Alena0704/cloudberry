@@ -244,8 +244,15 @@ TempResultResolve(const RangeVar *rv)
 		if (!isTempNamespace(LookupExplicitNamespace(rv->schemaname, true)))
 			return NULL;
 	}
-	else if (!CataloglessTempNamespaceFirst(rv->relname))
-		return NULL;
+	else
+	{
+		Oid			temp,
+					toast;
+
+		GetTempNamespaceState(&temp, &toast);
+		if (!RelationNameIsVisible(rv->relname, temp))
+			return NULL;
+	}
 
 	return entry;
 }

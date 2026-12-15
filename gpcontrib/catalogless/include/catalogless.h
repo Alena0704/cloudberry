@@ -126,7 +126,6 @@ extern void TempResultCloseReaders(void);
 #define CATALOGLESS_READ_NODE "CataloglessRead"
 #define CATALOGLESS_WRITE_NODE "CataloglessWrite"
 
-extern bool CataloglessTempNamespaceFirst(const char *name);
 extern void TempResultCheckCanCreate(void);
 extern int32 TempResultAssignId(void);
 extern void TempResultPrepareAppend(TempResultEntry *entry);
@@ -136,7 +135,7 @@ extern void CataloglessRegisterScanMethods(void);
 extern bool CataloglessIsRTE(RangeTblEntry *rte, int32 *vid);
 extern TempResultEntry *CataloglessRTEEntry(RangeTblEntry *rte);
 extern void CataloglessRegisterParser(void);
-extern Query *CataloglessTransformInsert(ParseState *, const InsertStmt *, TempResultEntry *);
+extern Query *CataloglessTransformInsert(ParseState *, const InsertStmt *);
 extern PlannedStmt *CataloglessPlanner(Query *, const char *, int, ParamListInfo, OptimizerOptions *);
 extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeTblEntry *);
 extern void CataloglessExecutorStart(QueryDesc *, int);

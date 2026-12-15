@@ -98,9 +98,9 @@ coerce_tempresult_row(ParseState *pstate, TempResultEntry *entry,
 }
 
 Query *
-CataloglessTransformInsert(ParseState *pstate, const InsertStmt *stmt,
-						   TempResultEntry *entry)
+CataloglessTransformInsert(ParseState *pstate, const InsertStmt *stmt)
 {
+	TempResultEntry *entry = TempResultLookup(stmt->relation->relname);
 	Query	   *query = makeNode(Query);
 	Query	   *result = makeNode(Query);
 	CreateTableAsStmt *append = makeNode(CreateTableAsStmt);
@@ -112,6 +112,9 @@ CataloglessTransformInsert(ParseState *pstate, const InsertStmt *stmt,
 	bool		values;
 	int			attno;
 
+	/* The parser has just resolved the target against our registry. */
+	if (!entry)
+		elog(ERROR, "catalogless INSERT target disappeared");
 	if (catalogless_deny_references)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("catalogless INSERT cannot be stored in a catalog object")));
