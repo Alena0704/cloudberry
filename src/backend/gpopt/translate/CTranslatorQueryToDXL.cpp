@@ -3938,10 +3938,18 @@ CTranslatorQueryToDXL::TranslateTVFToDXL(const RangeTblEntry *rte,
 				   GPOS_WSZ_LIT("SIRV functions"));
 	}
 
+	const IMDFunction *pmdfunc = m_md_accessor->RetrieveFunc(tvf_dxlop->FuncMdId());
 	ListCell *lc = nullptr;
 	ForEach(lc, funcexpr->args)
 	{
 		Node *arg_node = (Node *) lfirst(lc);
+		// A parameterized scan may need to run where the outer tuple is.
+		if (IMDFunction::EfelAny != pmdfunc->GetExecLocation() &&
+			!IsA(arg_node, Const))
+		{
+			GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
+					   GPOS_WSZ_LIT("EXECUTE ON with nonconstant arguments"));
+		}
 		is_subquery_in_args =
 			is_subquery_in_args || CTranslatorUtils::HasSubquery(arg_node);
 		CDXLNode *func_expr_arg_dxlnode =
@@ -3951,31 +3959,10 @@ CTranslatorQueryToDXL::TranslateTVFToDXL(const RangeTblEntry *rte,
 		tvf_dxlnode->AddChild(func_expr_arg_dxlnode);
 	}
 
-	CMDIdGPDB *mdid_func =
-		GPOS_NEW(m_mp) CMDIdGPDB(IMDId::EmdidGeneral, funcexpr->funcid);
-	const IMDFunction *pmdfunc = m_md_accessor->RetrieveFunc(mdid_func);
-	if (IMDFunction::EfelAny != pmdfunc->GetExecLocation())
+	if (IMDFunction::EfelAllSegments == pmdfunc->GetExecLocation())
 	{
-		// A parameterized scan may need to run where the outer tuple is.
-		// Keep the initial placement contract to independent calls.
-		ForEach(lc, funcexpr->args)
-		{
-			if (!IsA(lfirst(lc), Const))
-			{
-				GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
-						   GPOS_WSZ_LIT("EXECUTE ON with nonconstant arguments"));
-			}
-		}
-		if (rte->funcordinality)
-		{
-			GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
-					   GPOS_WSZ_LIT("EXECUTE ON with ordinality"));
-		}
-		if (IMDFunction::EfelAllSegments == pmdfunc->GetExecLocation())
-		{
-			// Allow Motions even when this is the only distributed input.
-			m_context->m_has_distributed_tables = true;
-		}
+		// Allow Motions even when this is the only distributed input.
+		m_context->m_has_distributed_tables = true;
 	}
 	if (is_subquery_in_args &&
 		IMDFunction::EfsVolatile == pmdfunc->GetFuncStability())
@@ -3984,7 +3971,6 @@ CTranslatorQueryToDXL::TranslateTVFToDXL(const RangeTblEntry *rte,
 			gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
 			GPOS_WSZ_LIT("Volatile functions with subqueries in arguments"));
 	}
-	mdid_func->Release();
 
 	return tvf_dxlnode;
 }
