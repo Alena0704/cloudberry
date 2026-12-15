@@ -84,6 +84,8 @@ static HTAB *paths;
 static LWLock *paths_lock;
 static List *readers = NIL;
 
+static inline void write_bytes(TempResultStream *stream, const void *data, size_t size);
+
 static void
 request_storage(void)
 {
@@ -242,7 +244,7 @@ TempResultCreateWriter(TempResultEntry *entry, int batch)
 	{
 		uint32		version = CATALOGLESS_FORMAT_VERSION;
 
-		TempResultWrite(stream, &version, sizeof(version));
+		write_bytes(stream, &version, sizeof(version));
 	}
 	return stream;
 }
@@ -275,8 +277,8 @@ flush_stream(TempResultStream *stream)
 	stream->pos = 0;
 }
 
-void
-TempResultWrite(TempResultStream *stream, const void *data, size_t size)
+static inline void
+write_bytes(TempResultStream *stream, const void *data, size_t size)
 {
 	const char *src = data;
 
@@ -293,13 +295,22 @@ TempResultWrite(TempResultStream *stream, const void *data, size_t size)
 	}
 }
 
+/* Keep the compact on-disk representation, omitting MinimalTuple padding. */
+void
+TempResultWriteTuple(TempResultStream *stream, uint32 len, const void *body)
+{
+	Assert(len >= SizeofMinimalTupleHeader);
+	write_bytes(stream, &len, sizeof(len));
+	write_bytes(stream, body, len - MINIMAL_TUPLE_DATA_OFFSET);
+}
+
 void
 TempResultFinishWriter(TempResultEntry *entry, TempResultStream *stream)
 {
 	uint32		marker = 0;
 
 	/* All participating segments publish a marker, even for zero rows. */
-	TempResultWrite(stream, &marker, sizeof(marker));
+	write_bytes(stream, &marker, sizeof(marker));
 	flush_stream(stream);
 	entry->end = stream->offset;
 	pfree(stream);

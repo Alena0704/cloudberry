@@ -30,12 +30,23 @@ CREATE TEMP TABLE cr_expected AS
 SELECT id, md5(payload) AS digest FROM cr_source DISTRIBUTED BY (id);
 CREATE TEMP TABLE cr_result WITH (catalogless) AS
 SELECT * FROM cr_source DISTRIBUTED BY (id);
+-- Projecting another column can leave the external payload in a virtual slot.
+CREATE TEMP TABLE cr_projected WITH (catalogless) AS
+SELECT id, payload, id+1 AS n FROM cr_source DISTRIBUTED BY (id);
 TRUNCATE cr_source;
+-- Old heap rows can have fewer physical columns than their current descriptor.
+ALTER TABLE cr_expected ADD COLUMN added int DEFAULT 73;
+CREATE TEMP TABLE cr_defaults WITH (catalogless) AS
+SELECT * FROM cr_expected DISTRIBUTED BY (id);
 DO $$
 BEGIN
   IF (SELECT count(*) FROM cr_result r JOIN cr_expected e USING (id)
       WHERE md5(r.payload) = e.digest) <> 10 THEN
     RAISE EXCEPTION 'catalogless result did not retain its TOAST values';
+  END IF;
+  IF (SELECT count(*) FROM cr_projected p JOIN cr_defaults d USING (id)
+      WHERE md5(p.payload) = d.digest AND p.n = id+1 AND d.added = 73) <> 10 THEN
+    RAISE EXCEPTION 'catalogless writer lost an external or missing attribute';
   END IF;
 END $$;
 
