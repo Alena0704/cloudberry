@@ -364,7 +364,7 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 	const char *refname = relation->relname;
 	Oid			relId = InvalidOid;
 	CommonTableExpr *cte = NULL;
-	bool		isenr = false;
+	const char *enrname = NULL;
 	Index		ctelevelsup = 0;
 	Index		levelsup;
 
@@ -383,12 +383,20 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 	if (!relation->schemaname)
 	{
 		cte = scanNameSpaceForCTE(pstate, refname, &ctelevelsup);
-		if (!cte)
-			isenr = scanNameSpaceForENR(pstate, refname);
+		if (!cte && scanNameSpaceForENR(pstate, refname))
+			enrname = refname;
 	}
 
-	if (!cte && !isenr)
-		relId = RangeVarGetRelid(relation, NoLock, true);
+	if (!cte && !enrname)
+	{
+		ParseENRMatch match;
+
+		/* A provider's plan identifier can differ from the SQL name. */
+		if (lookup_parse_ENR(pstate, relation, CMD_SELECT, &match))
+			enrname = match.plan_name;
+		else
+			relId = RangeVarGetRelid(relation, NoLock, true);
+	}
 
 	/* Now look for RTEs matching either the relation/CTE/ENR or the alias */
 	for (levelsup = 0;
@@ -411,8 +419,8 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
 				strcmp(rte->ctename, refname) == 0)
 				return rte;
 			if (rte->rtekind == RTE_NAMEDTUPLESTORE &&
-				isenr &&
-				strcmp(rte->enrname, refname) == 0)
+				enrname &&
+				strcmp(rte->enrname, enrname) == 0)
 				return rte;
 
 			if (rte->eref != NULL &&
@@ -2693,6 +2701,7 @@ addRangeTableEntryForENR(ParseState *pstate,
 		case ENR_NAMED_TUPLESTORE:
 		case ENR_CUSTOM:
 			rte->rtekind = RTE_NAMEDTUPLESTORE;
+			rte->alias = alias;
 			break;
 
 		default:
