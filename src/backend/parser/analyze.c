@@ -454,35 +454,19 @@ transformStmt(ParseState *pstate, Node *parseTree)
 			 * Optimizable statements
 			 */
 		case T_InsertStmt:
-			result = transformRelationTarget(pstate, parseTree,
-											 ((InsertStmt *) parseTree)->relation,
-											 CMD_INSERT);
-			if (!result)
-				result = transformInsertStmt(pstate, (InsertStmt *) parseTree);
+			result = transformInsertStmt(pstate, (InsertStmt *) parseTree);
 			break;
 
 		case T_DeleteStmt:
-			result = transformRelationTarget(pstate, parseTree,
-											 ((DeleteStmt *) parseTree)->relation,
-											 CMD_DELETE);
-			if (!result)
-				result = transformDeleteStmt(pstate, (DeleteStmt *) parseTree);
+			result = transformDeleteStmt(pstate, (DeleteStmt *) parseTree);
 			break;
 
 		case T_UpdateStmt:
-			result = transformRelationTarget(pstate, parseTree,
-											 ((UpdateStmt *) parseTree)->relation,
-											 CMD_UPDATE);
-			if (!result)
-				result = transformUpdateStmt(pstate, (UpdateStmt *) parseTree);
+			result = transformUpdateStmt(pstate, (UpdateStmt *) parseTree);
 			break;
 
 		case T_MergeStmt:
-			result = transformRelationTarget(pstate, parseTree,
-											 ((MergeStmt *) parseTree)->relation,
-											 CMD_MERGE);
-			if (!result)
-				result = transformMergeStmt(pstate, (MergeStmt *) parseTree);
+			result = transformMergeStmt(pstate, (MergeStmt *) parseTree);
 			break;
 
 		case T_SelectStmt:
@@ -724,7 +708,8 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 static Query *
 transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 {
-	Query	   *qry = makeNode(Query);
+	Query	   *qry;
+	const ParseRelationHooks *provider;
 	SelectStmt *selectStmt = (SelectStmt *) stmt->selectStmt;
 	List	   *exprList = NIL;
 	bool		isGeneralSelect;
@@ -744,6 +729,17 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 	/* There can't be any outer WITH to worry about */
 	Assert(pstate->p_ctenamespace == NIL);
 
+	/* A provider handling INSERT is responsible for the complete statement. */
+	provider = lookupTargetProvider(pstate, stmt->relation, true);
+	if (provider)
+	{
+		qry = provider->transformInsert(pstate, stmt);
+		if (!qry || !IsA(qry, Query))
+			elog(ERROR, "transformInsert did not return a Query");
+		return qry;
+	}
+
+	qry = makeNode(Query);
 	qry->commandType = CMD_INSERT;
 	pstate->p_is_insert = true;
 	pstate->p_is_on_conflict_update = false;
@@ -3917,12 +3913,8 @@ transformLockingClause(ParseState *pstate, Query *qry, LockingClause *lc,
 					transformLockingClause(pstate, rte->subquery,
 										   allrels, true);
 					break;
-				case RTE_FUNCTION:
-					/* No row mark survives for a function.  Check it here. */
-					checkRelationFunctionLock(pstate, rte, lc);
-					break;
 				default:
-					/* ignore JOIN, SPECIAL, VALUES, CTE RTEs */
+					/* ignore JOIN, SPECIAL, FUNCTION, VALUES, CTE RTEs */
 					break;
 			}
 		}

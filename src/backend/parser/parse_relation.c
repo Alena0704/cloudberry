@@ -110,12 +110,16 @@ static bool rte_visible_if_qualified(ParseState *pstate, RangeTblEntry *rte);
 static bool isQueryUsingTempRelation_walker(Node *node, void *context);
 
 
-/* Shared by FROM, DML target resolution and row-lock validation. */
+/* Session-wide names must be visible to independent parser callers. */
 static dlist_head relation_hooks = DLIST_STATIC_INIT(relation_hooks);
 
 void
-register_parse_relation_hooks(ParseRelationHooks *hooks)
+RegisterParseRelationHooks(ParseRelationHooks *hooks, Size size)
 {
+	if (size != sizeof(ParseRelationHooks))
+		elog(ERROR, "incompatible ParseRelationHooks size");
+	if (!hooks->resolveFrom)
+		elog(ERROR, "relation provider requires a name resolver");
 	if (!dlist_node_is_detached(&hooks->node))
 		elog(ERROR, "relation parser hooks already registered");
 	dlist_push_head(&relation_hooks, &hooks->node);
@@ -129,18 +133,18 @@ unregister_parse_relation_hooks(ParseRelationHooks *hooks)
 	dlist_delete_from_thoroughly(&relation_hooks, &hooks->node);
 }
 
-bool
-transformRelationFrom(ParseState *pstate, const RangeVar *rv, Node **replacement)
+/* The same provider owns a name in FROM, a name probe and a DML target. */
+const ParseRelationHooks *
+lookupRelationProvider(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
-	dlist_mutable_iter iter;
+	dlist_iter	iter;
 
-	dlist_foreach_modify(iter, &relation_hooks)
+	dlist_foreach(iter, &relation_hooks)
 	{
-		ParseRelationHooks *hooks = dlist_container(ParseRelationHooks, node, iter.cur);
+		const ParseRelationHooks *hooks = dlist_container(ParseRelationHooks, node, iter.cur);
 		Node	   *item = NULL;
 
-		if (!hooks->resolveFrom ||
-			!hooks->resolveFrom(pstate, rv, replacement ? &item : NULL))
+		if (!hooks->resolveFrom(pstate, rv, replacement ? &item : NULL))
 			continue;
 
 		if (replacement)
@@ -149,53 +153,34 @@ transformRelationFrom(ParseState *pstate, const RangeVar *rv, Node **replacement
 				elog(ERROR, "resolveFrom returned an invalid FROM item");
 			*replacement = item;
 		}
-		return true;
-	}
-	return false;
-}
-
-Query *
-transformRelationTarget(ParseState *pstate, const Node *stmt,
-						const RangeVar *target, CmdType command)
-{
-	dlist_mutable_iter iter;
-
-	/* Leave local ENR targets to setTargetTable for the normal error. */
-	if (dlist_is_empty(&relation_hooks) ||
-		(!target->schemaname && scanNameSpaceForENR(pstate, target->relname)))
-		return NULL;
-
-	dlist_foreach_modify(iter, &relation_hooks)
-	{
-		ParseRelationHooks *hooks = dlist_container(ParseRelationHooks, node, iter.cur);
-		Query	   *query;
-
-		if (!hooks->transformTarget)
-			continue;
-		query = hooks->transformTarget(pstate, target, command, stmt);
-		if (query)
-		{
-			if (!IsA(query, Query))
-				elog(ERROR, "transformTarget did not return a Query");
-			return query;
-		}
+		return hooks;
 	}
 	return NULL;
 }
 
-void
-checkRelationFunctionLock(ParseState *pstate, const RangeTblEntry *rte,
-						  const LockingClause *clause)
+/*
+ * ENRs hide target tables, CTEs do not.  A claimed name must never fall
+ * through to an earlier provider or to an unrelated catalog relation.
+ */
+const ParseRelationHooks *
+lookupTargetProvider(ParseState *pstate, const RangeVar *target, bool isInsert)
 {
-	dlist_mutable_iter iter;
+	const ParseRelationHooks *provider;
 
-	dlist_foreach_modify(iter, &relation_hooks)
-	{
-		ParseRelationHooks *hooks = dlist_container(ParseRelationHooks, node, iter.cur);
+	if (!target->schemaname && scanNameSpaceForENR(pstate, target->relname))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
+						target->relname)));
 
-		if (hooks->checkFunctionLock)
-			hooks->checkFunctionLock(pstate, rte, clause);
-	}
+	provider = lookupRelationProvider(pstate, target, NULL);
+	if (provider && (!isInsert || !provider->transformInsert))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot modify relation \"%s\" provided by an extension",
+						target->relname),
+				 parser_errposition(pstate, target->location)));
+	return provider;
 }
 
 /*

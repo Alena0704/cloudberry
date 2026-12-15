@@ -272,16 +272,9 @@ setTargetTable(ParseState *pstate, RangeVar *relation,
 	bool lockUpgraded = false;
 	LOCKMODE    lockmode;
 
-	/*
-	 * ENRs hide tables of the same name, so we need to check for them first.
-	 * In contrast, CTEs don't hide tables (for this purpose).
-	 */
-	if (relation->schemaname == NULL &&
-		scanNameSpaceForENR(pstate, relation->relname))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
-						relation->relname)));
+	/* INSERT already checked the target before processing its WITH clause. */
+	if (!pstate->p_is_insert)
+		(void) lookupTargetProvider(pstate, relation, false);
 
 	/* Close old target; this could only happen for multi-action rules */
 	if (pstate->p_target_relation != NULL)
@@ -673,11 +666,11 @@ transformRangeFunction(ParseState *pstate, RangeFunction *r)
 					 * forceDistRandom requires an actual relation.  Never
 					 * silently bypass a provider and scan a namesake.
 					 */
-					if (transformRelationFrom(pstate, rel, NULL))
+					if (lookupRelationProvider(pstate, rel, NULL))
 						ereport(ERROR,
 								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 								 errmsg("%s requires a catalog relation", GP_DIST_RANDOM_NAME),
-								 errdetail("A parser extension handles relation \"%s\".", rel->relname),
+								 errdetail("Relation \"%s\" is provided by an extension.", rel->relname),
 								 errhint("Specify the schema of the intended catalog relation."),
 								 parser_errposition(pstate, rel->location)));
 
@@ -1300,7 +1293,7 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 		{
 			Node	   *replacement;
 
-			if (transformRelationFrom(pstate, rv, &replacement))
+			if (lookupRelationProvider(pstate, rv, &replacement))
 				return transformFromClauseItem(pstate, replacement, top_nsitem, namespace);
 
 			nsitem = transformTableEntry(pstate, rv);

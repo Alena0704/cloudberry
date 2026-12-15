@@ -18,45 +18,50 @@
 #include "parser/parse_node.h"
 
 /*
- * Register a zero-initialized, backend-lifetime structure.  Methods are
- * optional.  The parser tries the most recent registration first, skipping
- * missing methods.  Callbacks must not delegate or modify the input tree.
- * A callback may unregister itself, but must not change other registrations.
+ * Relation providers belong to a backend, so the same session names work in
+ * ordinary queries, SPI and other callers with independent ParseStates.
+ * Register a zero-initialized, backend-lifetime structure.  The most recent
+ * registration gets the first chance at each name.  Do not change the
+ * registry from a callback, delegate, or modify the input tree.
  *
- * resolveFrom runs after CTE and ENR resolution and before catalog lookup.
- * Return false to decline.  On success put a new raw FROM item in *replacement.
- * The parser analyzes it recursively, so avoid cyclic replacements.
- * If replacement is NULL, only test the name.  gp_dist_random uses this
- * mode to reject virtual sources before opening a hidden catalog relation.
+ * resolveFrom is required.  For a FROM item, local CTEs and ENRs have
+ * priority.  Return false to decline or supply a fresh raw FROM item and
+ * return true.  The parser analyzes the item recursively, so avoid cycles.
+ * A NULL output requests only a name check (DML targets, gp_dist_random).
+ * The answer must be the same in both modes.
  *
- * transformTarget runs before INSERT, UPDATE, DELETE or MERGE analysis.
- * ENRs still take precedence.  Return NULL to decline or an analyzed Query
- * for the whole command, including its source and WITH.
+ * A local ENR also hides a DML target, while a CTE does not.  Once a
+ * provider claims the name, only its optional transformInsert can allow
+ * a write.  Return a complete analyzed Query including WITH and the
+ * source, or raise ERROR.  Other writes are rejected by the parser.
  *
- * The first match wins for each transformation.  All checkFunctionLock
- * callbacks run for functions covered by an implicit row lock, including
- * locks pushed into subqueries.  Any callback can raise ERROR.
+ * Providers run before catalog lookup.  Honor qualification, privileges,
+ * search_path and the position of pg_temp, including in SECURITY DEFINER
+ * code.  RelationNameIsVisible() checks for earlier catalog relations.
+ * A replacement need not depend on the OID of the hidden relation.  Call
+ * ResetPlanCache() when names are added, removed or rebound, including on
+ * rollback, and when registration changes the meaning of cached queries.
  */
 typedef struct ParseRelationHooks
 {
 	dlist_node	node;
 	bool		(*resolveFrom) (ParseState *pstate, const RangeVar *rv,
 								  Node **replacement);
-	Query	   *(*transformTarget) (ParseState *pstate, const RangeVar *rv,
-									CmdType command, const Node *stmt);
-	void		(*checkFunctionLock) (ParseState *pstate, const RangeTblEntry *rte,
-									  const LockingClause *clause);
+	Query	   *(*transformInsert) (ParseState *pstate, const InsertStmt *stmt);
 } ParseRelationHooks;
 
-extern void register_parse_relation_hooks(ParseRelationHooks *hooks);
-extern void unregister_parse_relation_hooks(ParseRelationHooks *hooks);
+/* Check the structure size before accessing any fields. */
+#define register_parse_relation_hooks(hooks) \
+	RegisterParseRelationHooks((hooks), sizeof(ParseRelationHooks))
 
-extern bool transformRelationFrom(ParseState *pstate, const RangeVar *rv,
-								  Node **replacement);
-extern Query *transformRelationTarget(ParseState *pstate, const Node *stmt,
-									  const RangeVar *target, CmdType command);
-extern void checkRelationFunctionLock(ParseState *pstate, const RangeTblEntry *rte,
-									  const LockingClause *clause);
+extern void RegisterParseRelationHooks(ParseRelationHooks *hooks, Size size);
+extern void unregister_parse_relation_hooks(ParseRelationHooks *hooks);
+extern const ParseRelationHooks *lookupRelationProvider(ParseState *pstate,
+													   const RangeVar *rv,
+													   Node **replacement);
+extern const ParseRelationHooks *lookupTargetProvider(ParseState *pstate,
+													 const RangeVar *target,
+													 bool isInsert);
 
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
 	"specified number of columns in WITH query \"%s\" must not " \
