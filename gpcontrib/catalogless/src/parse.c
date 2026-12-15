@@ -86,13 +86,20 @@ resolve_result(ParseState *pstate, const RangeVar *rv, CmdType command,
 	else if (command != CMD_INSERT)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("\"%s\" is a catalogless temp table", rv->relname),
-						errdetail("Catalogless temp tables support SELECT and DROP TABLE."),
+						errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE."),
 						parser_errposition(pstate, rv->location)));
 	return entry->enrname;
 }
 
+static Query *
+transform_insert(ParseState *pstate, InsertStmt *stmt, EphemeralNamedRelation enr)
+{
+	return CataloglessTransformInsert(pstate, copyObject(stmt), enr->reldata);
+}
+
 ParseQueryEnv catalogless_query_env = {
-	.resolve = resolve_result
+	.resolve = resolve_result,
+	.transformInsert = transform_insert
 };
 
 /* The backing ENR name is independent of the SQL alias and is copied into plans. */

@@ -116,6 +116,7 @@ extern void TempResultCloseReader(TempResultStream *stream);
 extern void TempResultCloseReaders(void);
 
 /* The extension owns every catalogless plan and utility payload. */
+#define CATALOGLESS_APPEND_OPTION "catalogless_append"
 #define CATALOGLESS_READ_NODE "CataloglessRead"
 #define CATALOGLESS_WRITE_NODE "CataloglessWrite"
 
@@ -128,6 +129,7 @@ extern void CataloglessRegisterScanMethods(void);
 extern ParseQueryEnv catalogless_query_env;
 extern bool TempResultNamespaceMatches(const RangeVar *rv);
 extern TempResultEntry *CataloglessRTEEntry(RangeTblEntry *rte);
+extern Query *CataloglessTransformInsert(ParseState *, InsertStmt *, TempResultEntry *);
 extern PlannedStmt *CataloglessPlanner(Query *, const char *, int, ParamListInfo, OptimizerOptions *);
 extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeTblEntry *);
 extern void CataloglessExecutorStart(QueryDesc *, int);
