@@ -13,6 +13,8 @@ INSERT INTO public.pr_shared VALUES (1);
 INSERT INTO public.pr_read VALUES (2);
 INSERT INTO public.pr_write VALUES (3);
 
+-- An invalid callback cannot detach the node being traversed.
+SELECT * FROM pr_unregister;
 -- Only the read-only provider is registered. Never write the hidden table.
 PREPARE pr_plan AS SELECT * FROM pr_shared ORDER BY i;
 EXECUTE pr_plan;

@@ -112,10 +112,21 @@ static bool isQueryUsingTempRelation_walker(Node *node, void *context);
 
 /* Session-wide names must be visible to independent parser callers. */
 static dlist_head relation_hooks = DLIST_STATIC_INIT(relation_hooks);
+static bool resolving_relation = false;
+
+static void
+check_provider_change(void)
+{
+	if (resolving_relation)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot change relation providers during name resolution")));
+}
 
 void
 RegisterParseRelationHooks(ParseRelationHooks *hooks, Size size)
 {
+	check_provider_change();
 	if (size != sizeof(ParseRelationHooks))
 		elog(ERROR, "incompatible ParseRelationHooks size");
 	if (!hooks->resolveFrom)
@@ -128,14 +139,14 @@ RegisterParseRelationHooks(ParseRelationHooks *hooks, Size size)
 void
 unregister_parse_relation_hooks(ParseRelationHooks *hooks)
 {
+	check_provider_change();
 	if (dlist_node_is_detached(&hooks->node))
 		elog(ERROR, "relation parser hooks are not registered");
 	dlist_delete_from_thoroughly(&relation_hooks, &hooks->node);
 }
 
-/* The same provider owns a name in FROM, a name probe and a DML target. */
-const ParseRelationHooks *
-lookupRelationProvider(ParseState *pstate, const RangeVar *rv, Node **replacement)
+static const ParseRelationHooks *
+find_relation_provider(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
 	dlist_iter	iter;
 
@@ -156,6 +167,33 @@ lookupRelationProvider(ParseState *pstate, const RangeVar *rv, Node **replacemen
 		return hooks;
 	}
 	return NULL;
+}
+
+/*
+ * A resolver can recursively invoke the parser or throw an error.  Keep the
+ * list stable until the outermost traversal finishes, including on error.
+ */
+const ParseRelationHooks *
+lookupRelationProvider(ParseState *pstate, const RangeVar *rv, Node **replacement)
+{
+	const ParseRelationHooks *provider;
+
+	if (dlist_is_empty(&relation_hooks))
+		return NULL;
+	if (resolving_relation)
+		return find_relation_provider(pstate, rv, replacement);
+
+	PG_TRY();
+	{
+		resolving_relation = true;
+		provider = find_relation_provider(pstate, rv, replacement);
+	}
+	PG_FINALLY();
+	{
+		resolving_relation = false;
+	}
+	PG_END_TRY();
+	return provider;
 }
 
 /*

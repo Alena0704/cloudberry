@@ -35,6 +35,8 @@ void		_PG_init(void);
 PG_FUNCTION_INFO_V1(test_set_provider);
 PG_FUNCTION_INFO_V1(test_parse_enr);
 
+static ParseRelationHooks reader;
+
 static bool
 resolve_alias(const RangeVar *rv, Node **replacement, char *name)
 {
@@ -51,6 +53,8 @@ resolve_alias(const RangeVar *rv, Node **replacement, char *name)
 static bool
 resolve_read(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
+	if (!rv->schemaname && strcmp(rv->relname, "pr_unregister") == 0)
+		unregister_parse_relation_hooks(&reader);
 	if (rv->schemaname || strcmp(rv->relname, "pr_shared") != 0)
 		return false;
 	return resolve_alias(rv, replacement, "pr_read");
