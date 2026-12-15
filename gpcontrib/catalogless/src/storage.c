@@ -258,6 +258,8 @@ flush_stream(TempResultStream *stream)
 			add_component(stream->target);
 		n = FileWrite(writer->files[part], stream->buffer + done, amount,
 					  offset, WAIT_EVENT_BUFFILE_WRITE);
+		if (n == 0 && errno == 0)
+			errno = ENOSPC;
 		if (n <= 0)
 			ereport(ERROR, (errcode_for_file_access(),
 							errmsg("could not write catalogless workfile: %m")));
@@ -310,6 +312,7 @@ TempResultTruncate(TempResultEntry *entry, off_t end)
 		return;
 	}
 	last = (end - 1) / COMPONENT_SIZE;
+	Assert(last < entry->writer->nfiles);
 	remove_components(entry, last + 1);
 	if (FileTruncate(entry->writer->files[last], end - last * COMPONENT_SIZE,
 					 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
@@ -388,11 +391,12 @@ TempResultRead(TempResultStream *stream, void *data, size_t size)
 		if (stream->pos == stream->available)
 		{
 			off_t		offset = stream->offset % COMPONENT_SIZE;
+			size_t		amount = Min(BLCKSZ, (size_t) (COMPONENT_SIZE - offset));
 			int			bytes;
 
 			if (!offset)
 				open_component(stream);
-			bytes = FileRead(stream->file, stream->buffer, BLCKSZ,
+			bytes = FileRead(stream->file, stream->buffer, amount,
 							 offset, WAIT_EVENT_BUFFILE_READ);
 			if (bytes < 0)
 				ereport(ERROR, (errcode_for_file_access(),
