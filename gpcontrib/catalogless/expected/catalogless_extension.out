@@ -22,6 +22,12 @@ CREATE TEMP VIEW cl_ordinary AS SELECT lower(upper('ordinary')) AS v;
 DO $$
 BEGIN
   BEGIN
+    CREATE TEMP TABLE IF NOT EXISTS cl_ordinary WITH (catalogless) AS SELECT 1 AS id;
+    RAISE EXCEPTION 'IF NOT EXISTS bypassed the missing marker check';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN
+    IF SQLERRM NOT LIKE '%extension is not installed%' THEN RAISE; END IF;
+  END;
+  BEGIN
     CREATE TEMP TABLE cl_missing WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED BY (id);
     RAISE EXCEPTION 'missing marker was accepted';
   EXCEPTION WHEN object_not_in_prerequisite_state THEN

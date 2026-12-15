@@ -124,6 +124,11 @@ BEGIN
     RAISE EXCEPTION 'creating without TEMP privilege was allowed';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
+  BEGIN
+    CREATE TEMP TABLE IF NOT EXISTS cr_source WITH (catalogless) AS SELECT 1 AS id;
+    RAISE EXCEPTION 'IF NOT EXISTS bypassed the TEMP privilege check';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
 END $$;
 RESET ROLE;
 
@@ -144,8 +149,7 @@ END $$;
 
 CREATE FUNCTION cr_restricted() RETURNS int LANGUAGE plpgsql AS $$
 BEGIN
-  CREATE TEMP TABLE cr_hidden WITH (catalogless)
-  AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+  CREATE TEMP TABLE IF NOT EXISTS cr_source WITH (catalogless) AS SELECT 1 AS id;
   RETURN 1;
 END $$;
 DO $$

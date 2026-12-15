@@ -153,7 +153,7 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 		TempResultPrepareAppend(entry);
 	}
 	else
-		vid = TempResultPrepareCreate();
+		vid = TempResultAssignId();
 	query = copyObject(query);
 	rewritten = QueryRewrite(query);
 	if (list_length(rewritten) != 1)
@@ -374,6 +374,10 @@ skip_create(RangeVar *rv, bool if_not_exists)
 static bool
 skip_ctas(CreateTableAsStmt *ctas, bool catalogless)
 {
+	/* Check eligibility before IF NOT EXISTS or creation of pg_temp. */
+	if (catalogless)
+		TempResultCheckCanCreate();
+
 	return skip_create(ctas->into->rel, ctas->if_not_exists) ||
 		(catalogless && CreateTableAsRelExists(ctas));
 }
