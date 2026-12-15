@@ -38,6 +38,12 @@
 /* Match BufFile component size and workfile file-count limit semantics. */
 #define COMPONENT_SIZE ((off_t) 0x40000000)
 
+/* Allow a benchmark build to vary I/O size independently of heap pages. */
+#ifndef CATALOGLESS_BUFFER_SIZE
+#define CATALOGLESS_BUFFER_SIZE BLCKSZ
+#endif
+StaticAssertDecl(CATALOGLESS_BUFFER_SIZE > 0, "empty catalogless I/O buffer");
+
 typedef struct StoreKey
 {
 	int32		session;
@@ -69,7 +75,7 @@ struct TempResultStream
 	off_t		offset;
 	size_t		pos;
 	size_t		available;
-	char		buffer[BLCKSZ];
+	char		buffer[CATALOGLESS_BUFFER_SIZE];
 };
 
 static shmem_request_hook_type prev_request;
@@ -276,13 +282,13 @@ TempResultWrite(TempResultStream *stream, const void *data, size_t size)
 
 	while (size > 0)
 	{
-		size_t		n = Min(size, BLCKSZ - stream->pos);
+		size_t		n = Min(size, CATALOGLESS_BUFFER_SIZE - stream->pos);
 
 		memcpy(stream->buffer + stream->pos, src, n);
 		stream->pos += n;
 		src += n;
 		size -= n;
-		if (stream->pos == BLCKSZ)
+		if (stream->pos == CATALOGLESS_BUFFER_SIZE)
 			flush_stream(stream);
 	}
 }
@@ -391,7 +397,8 @@ TempResultRead(TempResultStream *stream, void *data, size_t size)
 		if (stream->pos == stream->available)
 		{
 			off_t		offset = stream->offset % COMPONENT_SIZE;
-			size_t		amount = Min(BLCKSZ, (size_t) (COMPONENT_SIZE - offset));
+			size_t		amount = Min(CATALOGLESS_BUFFER_SIZE,
+								 (size_t) (COMPONENT_SIZE - offset));
 			int			bytes;
 
 			if (!offset)
