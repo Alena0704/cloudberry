@@ -72,13 +72,20 @@ catalog entries are tested. VACUUM runtime and long-term bloat are unmeasured.
 
 ## Statement analysis and execution
 
-Each extension registers its own `ParseRelationHooks` structure with
-`register_parse_relation_hooks`. The backend keeps a list and consults
-the newest registration first. Missing methods and declined names fall
-through to the next provider. A source-only provider therefore cannot
-hide an earlier provider's DML or lock checks. The first matching provider
-handles the source or target. All registered lock checks run unless one
-raises an error.
+A catalogless table is visible across SQL commands and through SPI. Those
+callers create independent `ParseState` objects. A backend registry lets
+each caller see the same session names. An extension registers its
+`ParseRelationHooks` with `register_parse_relation_hooks`. The backend
+checks the structure size and tries the newest registration first. The
+first resolver that claims a name owns both reads and writes. Callbacks
+must leave the registry unchanged.
+
+Providers must invalidate cached queries with `ResetPlanCache()` when
+bindings change. Replacing a table reference can remove the dependency
+on the original relation OID. Providers must also respect qualification
+and the effective search path. `RelationNameIsVisible()` checks whether
+a catalog relation in an earlier schema would hide the candidate. This
+matters for functions that put `pg_temp` last in their search path.
 
 * For a table in `FROM`, the parser first looks for a visible CTE or
   query-local ephemeral named relation. If neither matches, it passes the
@@ -87,18 +94,15 @@ raises an error.
   AS s(id integer, k integer)`. The parser analyzes this new `RangeFunction`
   just like a function in SQL. It handles joins, nested queries, CTE scopes
   and aliases. The extension leaves the original tree intact for reanalysis.
-* For a modification target `transformTarget` receives the command type and
-  the read-only raw statement. A local ENR still hides the target. A CTE
-  can hide a source with the same name while the target remains writable.
-  For an append, the extension returns an analyzed `Query` for the whole
-  INSERT. It rejects UPDATE, DELETE and MERGE against a catalogless target
-  before catalog lookup, so these commands cannot fall through to a
-  permanent namesake.
-* `checkFunctionLock` inspects function sources covered by a row lock.
-  Core normally skips these sources without recording a row mark. Checking
-  the function OID in `transformLockingClause` catches explicit marker calls
-  in CTEs, INSERT sources and subqueries even before parameter binding.
-  A lock targeting a separate heap table leaves the function untouched.
+* For a DML target, a local ENR takes precedence. A CTE can hide the
+  source while the target remains writable. The parser probes the same
+  `resolveFrom` method with a null output pointer. Only the matching
+  provider's optional `transformInsert` can accept an INSERT. It returns
+  a complete analyzed query. The parser rejects other writes to claimed
+  names before opening a catalog table.
+* Catalogless checks for row locks on named references in `resolveFrom`.
+  The parser retains its normal treatment of explicit functions in FROM.
+  An implicit locking clause skips a direct call to the marker.
 
 For `gp_dist_random`, the parser calls `resolveFrom` with a null output
 pointer. Catalogless only resolves the name in this mode. It builds no
@@ -205,17 +209,40 @@ leaving ordinary segment temp namespaces alone. A distributed user plan can
 also run on a writer, so both internal cleanup functions check how the
 command reached that writer.
 
+## SQL parsed by a segment
+
+A dispatched scan already carries the coordinator's selected identity.
+A function issuing its own SQL through SPI creates another parse state.
+On each segment the writer shares the visibility of each name, keyed by
+distributed session ID, with local readers. A match on an unqualified or
+temporary name raises `0A000` on the QE. The reader's search path can differ
+from the coordinator's after `SET LOCAL`. Explicit catalog schemas work as
+usual. The guard covers parser relation lookups, including INSERT targets.
+Catalog functions that take a relation OID retain their usual semantics.
+
+The writer reserves one slot per name until its last restorable identity
+is gone. Rollback restores visibility without allocating memory. A segment
+outside the distribution policy receives a name-only registration through
+`catalogless_reserve_internal` during CTAS. It creates no data files.
+The directory has `gp_workfile_max_entries` slots per instance and is
+separate from the workfile path directory.
+
+A visibility change advances a shared counter. Each QE checks the counter
+at executor start, before a dispatched function can reuse a saved SPI plan.
+Sessions sharing a counter can trigger extra invalidations. Only an exact
+match of session ID and name can block a reference.
+
 ## Server changes and limits
 
 The registry is private to `parse_relation.c`. Its API is declared in
-`parser/parse_relation.h`. The parser dispatches source lookups from
-`parse_clause.c` and target and lock checks from `analyze.c`. The planner sees
+`parser/parse_relation.h`. The parser resolves FROM items
+and checks non-INSERT targets in `parse_clause.c`. It handles INSERT in
+`analyze.c` before processing WITH. The planner sees
 an ordinary `RTE_FUNCTION` and needs no new relation kind or path handling.
 The MPP plan mutator in cdbplan.c copies CustomScan children and private
 data. In fd.c, FileWrite releases unused workfile reservations immediately
 after a short or failed write. A successful shrink in FileTruncate releases
-the discarded bytes. The module uses existing file interfaces and standard
-SPI behavior.
+the discarded bytes. The module uses existing file interfaces.
 
 The registry accepts up to 1,024 entries per session, including hidden
 drops. Eight sessions at this bound could exhaust a segment's default pool

@@ -22,12 +22,13 @@ and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
 in the target database. The server must include the relation hook registry
 (`register_parse_relation_hooks`) and the MPP plan and workfile fixes.
 Build and install the server and module together on every node. Rebuild any
-other modules built against the earlier global `parse_relation_hooks` pointer.
+other relation providers for the new resolver and optional INSERT callback.
 
-For an upgrade from 1.0 or 1.1, install the library and SQL scripts on all
-nodes, restart the cluster, then run `ALTER EXTENSION catalogless UPDATE TO
-'1.2'` in every database that has the extension. Version 1.1 adds the writer
-function used by `DISCARD ALL`. Version 1.2 adds `catalogless.table_size`.
+To upgrade from versions 1.0 through 1.2, install the library and SQL scripts
+on all nodes, restart the cluster, then run
+`ALTER EXTENSION catalogless UPDATE TO '1.3'` in every database that has the
+extension. Version 1.3 adds the internal function that registers names on
+segments outside a table's distribution policy.
 
 ## Lifetime
 
@@ -128,16 +129,19 @@ example above and report a missing relation if there is no catalog match.
 A privilege check on that name says nothing about the catalogless table.
 The extension checks ownership when a query accesses a catalogless result.
 
-**SQL parsed on a segment** has no access to the coordinator's session
-registry. A function running on a segment (QE) that issues its own SQL
-through SPI can resolve `stage` to a catalog table of the same name or
-receive an error, subject to normal segment access restrictions. For
-example, suppose a catalogless `stage` contains 7 and a replicated
-`public.stage` contains 99. A PL/pgSQL function running
-`EXECUTE 'SELECT i FROM stage' INTO n` can see 7 on the coordinator and 99
-on each segment. Read catalogless rows in the coordinator's query and pass
-their values as function arguments. Schema-qualify ordinary tables in SPI
-code.
+**SQL parsed on a segment.** Suppose a catalogless `stage` contains 7 and
+a replicated `public.stage` contains 99. With the default search path, the
+coordinator resolves `SELECT i FROM stage` to the catalogless table. The
+dispatched plan reads 7. A function running on a segment that issues its
+own `SELECT i FROM stage` through SPI gets an error (SQLSTATE `0A000`).
+The same applies to `pg_temp.stage` and the session's actual temp schema.
+
+A reused reader process can retain an earlier search path after `SET LOCAL`.
+While the catalogless name exists, a segment therefore rejects an unqualified
+reference even if `public` is first on its own search path. Use `public.stage`
+to read the catalog table where segment access is allowed. To work with
+catalogless rows, pass the column values to the function from the outer
+query. CTEs and query-local ephemeral named relations still take precedence.
 
 Use `CREATE TEMP TABLE IF NOT EXISTS` for conditional creation. Testing
 `to_regclass()` first can miss a catalogless table or find a permanent one.
@@ -154,10 +158,11 @@ physical copy of replicated data. For readable units use
 resolves the name in this session and checks ownership. It raises an error
 if the name resolves to an ordinary table.
 
-Catalogless results do not support row locks. A locking clause that covers
-a catalogless source fails during analysis, including inside a CTE or the
-source of an INSERT. In a join, use `FOR UPDATE OF h` to lock only the
-ordinary table aliased as `h`.
+A row lock on a named catalogless table fails during analysis, including
+inside a CTE or an INSERT source. In a join, use `FOR UPDATE OF h` to lock
+only the ordinary table aliased as `h`. An explicit call to the internal
+`catalogless_scan` function follows ordinary function semantics. An
+implicit `FOR UPDATE` on such a call acquires no row lock.
 
 ## Storage and visibility
 
@@ -173,6 +178,12 @@ On each segment, the workfile set retains the `gp_command_count` of the
 command that created it. This is the CTAS or the first INSERT after
 `ON COMMIT DELETE ROWS`. With `ON COMMIT PRESERVE ROWS`, later INSERTs in
 other transactions count toward the same `gp_workfile_limit_per_query` budget.
+
+Each segment also tracks visible catalogless names by session. This separate
+directory has `gp_workfile_max_entries` slots. A name keeps its slot while
+a DROP can still be rolled back, and after `ON COMMIT DELETE ROWS` releases
+the files. If the policy uses only some segments, CTAS sends one additional
+command to register the name on the remaining segments.
 
 The extension reserves a shared path directory at startup on each instance,
 sized for `gp_workfile_max_entries` components. Each key contains the session
@@ -237,14 +248,14 @@ charges and rollback after failed appends. The relation test exercises
 CTE shadowing, qualified names, MERGE, prepared INSERT after recreation
 and direct marker calls in stored definitions.
 
-To test multiple parser registrations, run
-`make -C gpcontrib/catalogless/test check-hooks` as a database superuser
-against a local development cluster with the extension installed. The test
-loads a FROM-only module from the build directory, which must be accessible
-at the same path on every node. It checks that an INSERT reaches the
-catalogless table and leaves the permanent namesake untouched. To reverse
-the order, preload the test library before `catalogless` on all nodes and
-run `psql -X -v ON_ERROR_STOP=1 -f gpcontrib/catalogless/test/hooks.sql`.
+Run `make -C src/test/modules/test_parse_relation_hooks install installcheck`
+to test two relation providers on a development cluster without catalogless.
+The module must be installed on all nodes. For the integration test, start a
+cluster with catalogless preloaded and the extension installed. Run
+`make -C gpcontrib/catalogless/test check-hooks` as a database superuser.
+This loads the same read-only test provider after catalogless. To reverse
+the order, preload `test_parse_relation_hooks` before `catalogless` on all
+nodes and run `psql -X -v ON_ERROR_STOP=1 -f gpcontrib/catalogless/test/hooks.sql`.
 
 To check interaction with Anser, use a three-segment cluster with
 `anser.enable = on` and preload `anser` before `catalogless` on all nodes.
