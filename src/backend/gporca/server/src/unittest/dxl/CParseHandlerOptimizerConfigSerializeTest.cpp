@@ -8,6 +8,7 @@
 #include "gpopt/optimizer/COptimizerConfig.h"
 #include "naucrates/dxl/CDXLUtils.h"
 #include "naucrates/dxl/xml/CXMLSerializer.h"
+#include "naucrates/md/CMDIdGPDB.h"
 
 #include "unittest/gpopt/CTestUtils.h"
 
@@ -122,6 +123,23 @@ CParseHandlerOptimizerConfigSerializeTest::EresUnittest()
 
 	GPOS_UNITTEST_ASSERT(strExpected.Equals(&str));
 
+	// Old dumps have no overrides. A new dump must replay all of them.
+	gpmd::IMdIdArray *tvfs = GPOS_NEW(mp) gpmd::IMdIdArray(mp);
+	tvfs->Append(GPOS_NEW(mp) gpmd::CMDIdGPDB(gpmd::IMDId::EmdidGeneral, 90001));
+	tvfs->Append(GPOS_NEW(mp) gpmd::CMDIdGPDB(gpmd::IMDId::EmdidGeneral, 90002));
+	GPOS_UNITTEST_ASSERT(!poc->IsDistributedTVF((*tvfs)[0]));
+	poc->SetDistributedTVFs(tvfs);
+
+	CWStringDynamic with_tvfs(mp);
+	COstreamString output(&with_tvfs);
+	SerializeOptimizerConfig(mp, poc, output, false);
+	CAutoRg<CHAR> xml(CDXLUtils::CreateMultiByteCharStringFromWCString(
+		mp, with_tvfs.GetBuffer()));
+	COptimizerConfig *replayed =
+		CDXLUtils::ParseDXLToOptimizerConfig(mp, xml.Rgt(), szValidationPath);
+	GPOS_UNITTEST_ASSERT(replayed->IsDistributedTVF((*tvfs)[0]));
+	GPOS_UNITTEST_ASSERT(replayed->IsDistributedTVF((*tvfs)[1]));
+	replayed->Release();
 	poc->Release();
 
 	return GPOS_OK;
