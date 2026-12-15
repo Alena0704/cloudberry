@@ -62,24 +62,30 @@ BEGIN
   IF plan NOT LIKE '%Motion 2:3%' OR plan NOT LIKE '%Anser Bloom Producer%' THEN
     RAISE EXCEPTION 'expected two producers with direct dispatch, got %', plan;
   END IF;
-  plan := '';
-  FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || mixed LOOP
-    plan := plan || line || E'\n';
+  FOREACH use_orca IN ARRAY ARRAY[false, true] LOOP
+    EXIT WHEN use_orca AND gp_opt_version() LIKE '%without ORCA%';
+    PERFORM set_config('optimizer', use_orca::text, true);
+    plan := '';
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || mixed LOOP
+      plan := plan || line || E'\n';
+    END LOOP;
+    IF (use_orca AND plan NOT LIKE '%Optimizer: GPORCA%') OR
+       plan NOT LIKE '%Anser Bloom Producer%' OR
+       plan NOT LIKE '%Anser Bloom Consumer%' OR plan NOT LIKE '%CataloglessRead%' THEN
+      RAISE EXCEPTION 'expected a mixed Anser and catalogless plan, got %', plan;
+    END IF;
+    EXECUTE mixed INTO matched, small;
+    IF matched <> 16000 OR small <> 120 THEN
+      RAISE EXCEPTION 'wrong join counts (%, %)', matched, small;
+    END IF;
+    EXECUTE 'CREATE TEMP TABLE cl_saved WITH (catalogless) AS ' || source ||
+            ' DISTRIBUTED BY (id)';
+    EXECUTE 'INSERT INTO cl_saved ' || source;
+    EXECUTE 'SELECT count(matched) FROM cl_saved' INTO matched;
+    IF matched <> 32000 THEN
+      RAISE EXCEPTION 'wrong match count after CTAS and INSERT (%)', matched;
+    END IF;
+    DROP TABLE cl_saved;
   END LOOP;
-  IF plan NOT LIKE '%Anser Bloom Producer%' OR
-     plan NOT LIKE '%Anser Bloom Consumer%' OR plan NOT LIKE '%CataloglessRead%' THEN
-    RAISE EXCEPTION 'expected a mixed Anser and catalogless plan, got %', plan;
-  END IF;
-  EXECUTE mixed INTO matched, small;
-  IF matched <> 16000 OR small <> 120 THEN
-    RAISE EXCEPTION 'wrong join counts (%, %)', matched, small;
-  END IF;
-  EXECUTE 'CREATE TEMP TABLE cl_saved WITH (catalogless) AS ' || source ||
-          ' DISTRIBUTED BY (id)';
-  EXECUTE 'INSERT INTO cl_saved ' || source;
-  EXECUTE 'SELECT count(matched) FROM cl_saved' INTO matched;
-  IF matched <> 32000 THEN
-    RAISE EXCEPTION 'wrong match count after CTAS and INSERT (%)', matched;
-  END IF;
 END $$;
 ROLLBACK;
