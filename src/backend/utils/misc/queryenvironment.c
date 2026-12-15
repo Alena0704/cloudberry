@@ -5,8 +5,8 @@
  *	  relations.  Initial use is for named tuplestores for delta information
  *	  from "normal" relations.
  *
- * Keep ordinary query-local ENRs in registration order. A provider can
- * register many more names, so keep its list sorted for binary search.
+ * Keep ordinary query-local ENRs in registration order. Session environments can
+ * register many more names, so keep their lists sorted for binary search.
  *
  * Portions Copyright (c) 1996-2023, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -43,6 +43,16 @@ QueryEnvironment *
 create_queryEnv(void)
 {
 	return (QueryEnvironment *) palloc0(sizeof(QueryEnvironment));
+}
+
+/* For large groups of ENRs whose registration order is immaterial. */
+QueryEnvironment *
+create_ordered_queryEnv(void)
+{
+	QueryEnvironment *env = create_queryEnv();
+
+	env->ordered = true;
+	return env;
 }
 
 /*
@@ -192,8 +202,6 @@ register_ENR(QueryEnvironment *queryEnv, EphemeralNamedRelation enr)
 	Assert(enr != NULL);
 	Assert(get_ENR(queryEnv, enr->md.name) == NULL);
 
-	if (queryEnv->namedRelList == NIL)
-		queryEnv->ordered = enr->md.enrtype == ENR_CUSTOM;
 	if (queryEnv->ordered)
 	{
 		int			pos = enr_lower_bound(queryEnv->namedRelList, enr->md.name);

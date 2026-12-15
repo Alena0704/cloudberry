@@ -82,6 +82,8 @@ typedef struct QueryEnvironment QueryEnvironment;
 
 
 extern QueryEnvironment *create_queryEnv(void);
+/* Keep ENRs sorted by name for binary search, even across empty periods. */
+extern QueryEnvironment *create_ordered_queryEnv(void);
 extern EphemeralNamedRelationMetadata get_visible_ENR_metadata(QueryEnvironment *queryEnv, const char *refname);
 extern void register_ENR(QueryEnvironment *queryEnv, EphemeralNamedRelation enr);
 extern void unregister_ENR(QueryEnvironment *queryEnv, const char *name);
