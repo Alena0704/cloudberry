@@ -202,8 +202,6 @@ CataloglessRTEEntry(RangeTblEntry *rte)
 	return entry;
 }
 
-static const ParseRelationHooks *previous_relation_hooks;
-
 static TempResultEntry *
 resolve_relation(const RangeVar *rv)
 {
@@ -211,8 +209,8 @@ resolve_relation(const RangeVar *rv)
 }
 
 /* Only the replacement belongs to us.  The raw statement may be cached. */
-static Node *
-transform_from(ParseState *pstate, const RangeVar *rv)
+static bool
+resolve_from(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
 	TempResultEntry *entry = resolve_relation(rv);
 	RangeFunction *rf;
@@ -221,11 +219,11 @@ transform_from(ParseState *pstate, const RangeVar *rv)
 			   *name;
 
 	if (!entry)
-	{
-		if (previous_relation_hooks && previous_relation_hooks->transformFrom)
-			return previous_relation_hooks->transformFrom(pstate, rv);
-		return NULL;
-	}
+		return false;
+
+	/* gp_dist_random only asks whether the name hides a catalog relation. */
+	if (!replacement)
+		return true;
 
 	TempResultCheckOwner(entry);
 	if (getLockedRefname(pstate, rv->alias ? rv->alias->aliasname : rv->relname))
@@ -262,7 +260,8 @@ transform_from(ParseState *pstate, const RangeVar *rv)
 		col->location = -1;
 		rf->coldeflist = lappend(rf->coldeflist, col);
 	}
-	return (Node *) rf;
+	*replacement = (Node *) rf;
+	return true;
 }
 
 /* Only a catalogless target can take over analysis of the entire command. */
@@ -273,11 +272,7 @@ transform_target(ParseState *pstate, const RangeVar *rv,
 	TempResultEntry *entry = resolve_relation(rv);
 
 	if (!entry)
-	{
-		if (previous_relation_hooks && previous_relation_hooks->transformTarget)
-			return previous_relation_hooks->transformTarget(pstate, rv, command, stmt);
 		return NULL;
-	}
 
 	if (command == CMD_INSERT)
 		return CataloglessTransformInsert(pstate, (const InsertStmt *) stmt, entry);
@@ -300,9 +295,6 @@ check_function_lock(ParseState *pstate, const RangeTblEntry *rte,
 {
 	ListCell   *lc;
 
-	if (previous_relation_hooks && previous_relation_hooks->checkFunctionLock)
-		previous_relation_hooks->checkFunctionLock(pstate, rte, clause);
-
 	foreach(lc, rte->functions)
 	{
 		RangeTblFunction *rtfunc = lfirst_node(RangeTblFunction, lc);
@@ -316,14 +308,13 @@ check_function_lock(ParseState *pstate, const RangeTblEntry *rte,
 void
 CataloglessRegisterParser(void)
 {
-	static const ParseRelationHooks hooks = {
-		.transformFrom = transform_from,
+	static ParseRelationHooks hooks = {
+		.resolveFrom = resolve_from,
 		.transformTarget = transform_target,
 		.checkFunctionLock = check_function_lock
 	};
 
-	previous_relation_hooks = parse_relation_hooks;
-	parse_relation_hooks = &hooks;
+	register_parse_relation_hooks(&hooks);
 }
 
 static bool
