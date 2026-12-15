@@ -18,7 +18,7 @@
 /*-------------------------------------------------------------------------
  *
  * insert.c
- *    INSERT into transaction-local catalogless results.
+ *    INSERT into session-local catalogless results.
  *
  * An append is planned as a SELECT with the existing result's distribution
  * policy and executed by the catalogless CTAS receiver. No fake catalog

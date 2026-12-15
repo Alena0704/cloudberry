@@ -100,10 +100,6 @@ catalogless_option(CreateTableAsStmt *stmt)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("catalogless temp tables: WITH NO DATA is not supported")));
-	if (into->onCommit != ONCOMMIT_NOOP)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("catalogless temp tables: ON COMMIT clauses are not supported")));
 	if (IsA(stmt->query, ExecuteStmt))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -188,18 +184,15 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 	{
 		if (!equalTupleDescs(storedesc, entry->tupdesc, false) || !GpPolicyEqual(policy, entry->policy))
 			elog(ERROR, "catalogless INSERT target metadata changed");
-		FreeTupleDesc(storedesc);
-		storedesc = CreateTupleDescCopy(entry->tupdesc);
 	}
 	else
-		entry = TempResultRegister(relation->relname, vid, storedesc, policy);
+		entry = TempResultRegister(relation->relname, vid, storedesc, policy, into->onCommit);
 	TempResultBeginWrite(entry);
 	exec_init_plan_tree_base(&nodeids.base, plan);
 	max_node_id((Node *) plan->planTree, &nodeids);
 	foreach(lc, plan->subplans)
 		max_node_id(lfirst(lc), &nodeids);
-	plan->planTree = (Plan *) CataloglessMakeWriter(plan->planTree, entry->name,
-													entry->vid, entry->nbatches, append, storedesc, policy);
+	plan->planTree = (Plan *) CataloglessMakeWriter(plan->planTree, entry, append);
 	plan->planTree->plan_node_id = nodeids.maxid + 1;
 	/* The source already has a writer slice and the required distribution. */
 	plan->intoClause = NULL;
@@ -541,6 +534,21 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 	bool		deny = catalogless_deny_references;
 	bool		force = catalogless_force_planner;
 	bool		explain_write = false;
+
+	if (IsA(node, DiscardStmt))
+	{
+		DiscardMode target = ((DiscardStmt *) node)->target;
+
+		call_utility(stmt, text, readOnly, context, params, env, dest, qc);
+		if ((target == DISCARD_TEMP || target == DISCARD_ALL) && TempResultHasEntries())
+		{
+			/* Only DISCARD TEMP is dispatched by core. */
+			if (target == DISCARD_ALL && Gp_role == GP_ROLE_DISPATCH)
+				CdbDispatchCommand("DISCARD TEMP", DF_NEED_TWO_PHASE, NULL);
+			TempResultDiscard();
+		}
+		return;
+	}
 
 	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, PrepareStmt) &&
 		is_append_target(((PrepareStmt *) node)->query))

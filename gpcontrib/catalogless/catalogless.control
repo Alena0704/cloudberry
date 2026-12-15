@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-comment = 'transaction-local distributed catalogless temporary results'
+comment = 'session-local distributed catalogless temporary results'
 default_version = '1.0'
 module_pathname = '$libdir/catalogless'
 relocatable = false

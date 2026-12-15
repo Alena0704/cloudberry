@@ -13,7 +13,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- Catalogless CTAS: no catalog objects and transaction-local shared stores.
+-- Catalogless CTAS: no catalog objects and session-local shared stores.
 SET optimizer = off;
 SELECT boot_val = 'off' AS disabled_by_default
 FROM pg_settings WHERE name = 'catalogless.enable';
@@ -76,7 +76,7 @@ DECLARE cl_cursor CURSOR FOR SELECT id FROM cl_result ORDER BY id;
 FETCH 3 FROM cl_cursor;
 CLOSE cl_cursor;
 DROP TABLE cl_result;
-CREATE TEMP TABLE cl_result WITH (catalogless) AS SELECT 7 AS id DISTRIBUTED BY (id);
+CREATE TEMP TABLE cl_result WITH (catalogless) ON COMMIT DROP AS SELECT 7 AS id DISTRIBUTED BY (id);
 EXECUTE cl_read;
 DEALLOCATE cl_read;
 COMMIT;

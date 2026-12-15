@@ -19,7 +19,7 @@ BEGIN;
 CREATE TEMP TABLE ci_heap AS
   SELECT g AS id, g % 13 AS k, 'initial'::text AS payload
   FROM generate_series(1,1000) g DISTRIBUTED BY (id);
-CREATE TEMP TABLE ci WITH (catalogless) AS
+CREATE TEMP TABLE ci WITH (catalogless) ON COMMIT DROP AS
   SELECT * FROM ci_heap DISTRIBUTED BY (id);
 INSERT INTO ci VALUES (1001, 0, 'a'), (1002, 1, 'b');
 INSERT INTO ci_heap VALUES (1001, 0, 'a'), (1002, 1, 'b');
