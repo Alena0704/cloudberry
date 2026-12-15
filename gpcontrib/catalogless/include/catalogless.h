@@ -116,7 +116,7 @@ extern void TempResultBeginWrite(TempResultEntry *entry);
 extern void TempResultPublish(TempResultEntry *entry);
 extern void TempResultStorageInit(void);
 extern TempResultStream *TempResultCreateWriter(TempResultEntry *entry, int batch);
-extern void TempResultWrite(TempResultStream *stream, const void *data, size_t size);
+extern void TempResultWriteTuple(TempResultStream *stream, uint32 len, const void *body);
 extern void TempResultFinishWriter(TempResultEntry *entry, TempResultStream *stream);
 extern void TempResultTruncate(TempResultEntry *entry, off_t end);
 extern void TempResultCloseWriter(TempResultEntry *entry);
