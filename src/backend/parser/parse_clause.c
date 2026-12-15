@@ -60,8 +60,6 @@
 #include "utils/regproc.h"
 #include "utils/syscache.h"
 
-const ParseRelationHooks *parse_relation_hooks = NULL;
-
 static int	extractRemainingColumns(ParseState *pstate,
 									ParseNamespaceColumn *src_nscolumns,
 									List *src_colnames,
@@ -608,21 +606,6 @@ transformRangeSubselect(ParseState *pstate, RangeSubselect *r)
 }
 
 
-/* Look up a replacement without modifying the caller's RangeVar. */
-static Node *
-getRelationReplacement(ParseState *pstate, const RangeVar *rv)
-{
-	Node	   *replacement;
-
-	if (!parse_relation_hooks || !parse_relation_hooks->transformFrom)
-		return NULL;
-
-	replacement = parse_relation_hooks->transformFrom(pstate, rv);
-	if (replacement && (replacement == (const Node *) rv || IsA(replacement, Query)))
-		elog(ERROR, "parse_relation_hooks returned an invalid FROM item");
-	return replacement;
-}
-
 /*
  * transformRangeFunction --- transform a function call appearing in FROM
  */
@@ -690,7 +673,7 @@ transformRangeFunction(ParseState *pstate, RangeFunction *r)
 					 * forceDistRandom requires an actual relation.  Never
 					 * silently bypass a provider and scan a namesake.
 					 */
-					if (getRelationReplacement(pstate, rel))
+					if (transformRelationFrom(pstate, rel, NULL))
 						ereport(ERROR,
 								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 								 errmsg("%s requires a catalog relation", GP_DIST_RANDOM_NAME),
@@ -1315,9 +1298,9 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 
 		if (!nsitem)
 		{
-			Node	   *replacement = getRelationReplacement(pstate, rv);
+			Node	   *replacement;
 
-			if (replacement)
+			if (transformRelationFrom(pstate, rv, &replacement))
 				return transformFromClauseItem(pstate, replacement, top_nsitem, namespace);
 
 			nsitem = transformTableEntry(pstate, rv);

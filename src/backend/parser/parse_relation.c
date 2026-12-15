@@ -110,6 +110,111 @@ static bool rte_visible_if_qualified(ParseState *pstate, RangeTblEntry *rte);
 static bool isQueryUsingTempRelation_walker(Node *node, void *context);
 
 
+/* Shared by FROM, DML target resolution and row-lock validation. */
+static dlist_head relation_hooks = DLIST_STATIC_INIT(relation_hooks);
+
+/* Fall back to the original hook while its caller migrates. */
+const ParseRelationHooks *parse_relation_hooks = NULL;
+
+void
+register_parse_relation_hooks(ParseRelationHooks *hooks)
+{
+	if (!dlist_node_is_detached(&hooks->node))
+		elog(ERROR, "relation parser hooks already registered");
+	dlist_push_head(&relation_hooks, &hooks->node);
+}
+
+void
+unregister_parse_relation_hooks(ParseRelationHooks *hooks)
+{
+	if (dlist_node_is_detached(&hooks->node))
+		elog(ERROR, "relation parser hooks are not registered");
+	dlist_delete_from_thoroughly(&relation_hooks, &hooks->node);
+}
+
+bool
+transformRelationFrom(ParseState *pstate, const RangeVar *rv, Node **replacement)
+{
+	dlist_mutable_iter iter;
+
+	dlist_foreach_modify(iter, &relation_hooks)
+	{
+		ParseRelationHooks *hooks = dlist_container(ParseRelationHooks, node, iter.cur);
+		Node	   *item = NULL;
+
+		if (!hooks->resolveFrom ||
+			!hooks->resolveFrom(pstate, rv, replacement ? &item : NULL))
+			continue;
+
+		if (replacement)
+		{
+			if (!item || item == (const Node *) rv || IsA(item, Query))
+				elog(ERROR, "resolveFrom returned an invalid FROM item");
+			*replacement = item;
+		}
+		return true;
+	}
+	if (parse_relation_hooks && parse_relation_hooks->transformFrom)
+	{
+		Node	   *item = parse_relation_hooks->transformFrom(pstate, rv);
+
+		if (item && (item == (const Node *) rv || IsA(item, Query)))
+			elog(ERROR, "transformFrom returned an invalid FROM item");
+		if (replacement)
+			*replacement = item;
+		return item != NULL;
+	}
+	return false;
+}
+
+Query *
+transformRelationTarget(ParseState *pstate, const Node *stmt,
+						const RangeVar *target, CmdType command)
+{
+	dlist_mutable_iter iter;
+
+	/* Leave local ENR targets to setTargetTable for the normal error. */
+	if ((dlist_is_empty(&relation_hooks) && !parse_relation_hooks) ||
+		(!target->schemaname && scanNameSpaceForENR(pstate, target->relname)))
+		return NULL;
+
+	dlist_foreach_modify(iter, &relation_hooks)
+	{
+		ParseRelationHooks *hooks = dlist_container(ParseRelationHooks, node, iter.cur);
+		Query	   *query;
+
+		if (!hooks->transformTarget)
+			continue;
+		query = hooks->transformTarget(pstate, target, command, stmt);
+		if (query)
+		{
+			if (!IsA(query, Query))
+				elog(ERROR, "transformTarget did not return a Query");
+			return query;
+		}
+	}
+	if (parse_relation_hooks && parse_relation_hooks->transformTarget)
+		return parse_relation_hooks->transformTarget(pstate, target, command, stmt);
+	return NULL;
+}
+
+void
+checkRelationFunctionLock(ParseState *pstate, const RangeTblEntry *rte,
+						  const LockingClause *clause)
+{
+	dlist_mutable_iter iter;
+
+	dlist_foreach_modify(iter, &relation_hooks)
+	{
+		ParseRelationHooks *hooks = dlist_container(ParseRelationHooks, node, iter.cur);
+
+		if (hooks->checkFunctionLock)
+			hooks->checkFunctionLock(pstate, rte, clause);
+	}
+	if (parse_relation_hooks && parse_relation_hooks->checkFunctionLock)
+		parse_relation_hooks->checkFunctionLock(pstate, rte, clause);
+}
+
 /*
  * refnameNamespaceItem
  *	  Given a possibly-qualified refname, look to see if it matches any visible

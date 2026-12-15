@@ -14,31 +14,36 @@
 #ifndef PARSE_RELATION_H
 #define PARSE_RELATION_H
 
+#include "lib/ilist.h"
 #include "parser/parse_node.h"
 
 /*
- * One registration per extension.  All methods are optional.  Keep the
- * previous pointer and delegate unhandled names and lock checks to it.
- * The parser owns the inputs.  Never modify a cached statement in place.
+ * Register a zero-initialized, backend-lifetime structure.  Methods are
+ * optional.  The parser tries the most recent registration first, skipping
+ * missing methods.  Callbacks must not delegate or modify the input tree.
+ * A callback may unregister itself, but must not change other registrations.
  *
- * transformFrom runs after CTE and ENR resolution, before catalog lookup.
- * Return a new raw FROM item (e.g. RangeFunction) or NULL to fall through.
- * Avoid cycles since the parser analyzes the replacement recursively.
- * gp_dist_random also checks its relation name here.  It requires a catalog
- * relation and rejects replacements to avoid scanning a hidden table.
+ * resolveFrom runs after CTE and ENR resolution and before catalog lookup.
+ * Return false to decline.  On success put a new raw FROM item in *replacement.
+ * The parser analyzes it recursively, so avoid cyclic replacements.
+ * If replacement is NULL, only test the name.  gp_dist_random uses this
+ * mode to reject virtual sources before opening a hidden catalog relation.
  *
  * transformTarget runs before INSERT, UPDATE, DELETE or MERGE analysis.
- * ENRs still take precedence.  Return NULL for normal analysis, or an
- * analyzed Query for the whole command, including its source and WITH.
- * Either method may raise ERROR to reject a reference.
+ * ENRs still take precedence.  Return NULL to decline or an analyzed Query
+ * for the whole command, including its source and WITH.
  *
- * checkFunctionLock can reject a row lock that would otherwise be silently
- * ignored for a function in FROM, including locks pushed into subqueries.
- * Explicitly naming a function in FOR UPDATE OF is already an error.
+ * The first match wins for each transformation.  All checkFunctionLock
+ * callbacks run for functions covered by an implicit row lock, including
+ * locks pushed into subqueries.  Any callback can raise ERROR.
  */
 typedef struct ParseRelationHooks
 {
+	/* Temporary source compatibility for the existing caller. */
 	Node	   *(*transformFrom) (ParseState *pstate, const RangeVar *rv);
+	dlist_node	node;
+	bool		(*resolveFrom) (ParseState *pstate, const RangeVar *rv,
+								  Node **replacement);
 	Query	   *(*transformTarget) (ParseState *pstate, const RangeVar *rv,
 									CmdType command, const Node *stmt);
 	void		(*checkFunctionLock) (ParseState *pstate, const RangeTblEntry *rte,
@@ -46,6 +51,15 @@ typedef struct ParseRelationHooks
 } ParseRelationHooks;
 
 extern PGDLLIMPORT const ParseRelationHooks *parse_relation_hooks;
+extern void register_parse_relation_hooks(ParseRelationHooks *hooks);
+extern void unregister_parse_relation_hooks(ParseRelationHooks *hooks);
+
+extern bool transformRelationFrom(ParseState *pstate, const RangeVar *rv,
+								  Node **replacement);
+extern Query *transformRelationTarget(ParseState *pstate, const Node *stmt,
+									  const RangeVar *target, CmdType command);
+extern void checkRelationFunctionLock(ParseState *pstate, const RangeTblEntry *rte,
+									  const LockingClause *clause);
 
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
 	"specified number of columns in WITH query \"%s\" must not " \
