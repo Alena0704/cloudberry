@@ -262,11 +262,8 @@ BEGIN
     'CREATE RULE cl_marker_rule AS ON INSERT TO public.cl_guard DO ALSO SELECT * FROM catalogless.catalogless_scan(1, ''cl_guard'') AS s(id int)',
     'SELECT * FROM (SELECT * FROM cl_guard) sub FOR UPDATE',
     'SELECT * FROM (SELECT * FROM (SELECT * FROM cl_guard) s) sub FOR SHARE OF sub',
-    'SELECT * FROM (SELECT * FROM catalogless.catalogless_scan(1, ''cl_guard'') AS s(id int)) sub FOR UPDATE',
-    -- Lock checks run before constant folding and parameter binding.
-    'SELECT * FROM (SELECT * FROM catalogless.catalogless_scan(0 + 1, ''cl_guard'') AS s(id int)) sub FOR UPDATE',
-    'SELECT * FROM (SELECT * FROM catalogless.catalogless_scan(1, ''cl'' || ''_guard'') AS s(id int)) sub FOR SHARE',
-    'PREPARE cl_lock(int) AS SELECT * FROM (SELECT * FROM catalogless.catalogless_scan($1, ''cl_guard'') AS s(id int)) sub FOR SHARE OF sub',
+    'SELECT * FROM (SELECT * FROM pg_temp.cl_guard) sub FOR UPDATE',
+    'PREPARE cl_lock(int) AS SELECT * FROM (SELECT * FROM cl_guard WHERE id = $1) sub FOR SHARE OF sub',
     'CREATE RULE cl_also AS ON INSERT TO public.cl_guard DO ALSO INSERT INTO cl_guard VALUES (9)',
     'CREATE RULE cl_instead AS ON INSERT TO public.cl_guard DO INSTEAD INSERT INTO cl_guard VALUES (9)',
     'TRUNCATE cl_guard', 'ALTER TABLE cl_guard ADD COLUMN wrong int',
@@ -282,7 +279,9 @@ BEGIN
       EXECUTE cmd;
       RAISE EXCEPTION 'accepted %', cmd;
     EXCEPTION WHEN feature_not_supported THEN
-      IF SQLERRM NOT LIKE '%catalogless%' THEN RAISE; END IF;
+      IF cmd LIKE 'UPDATE %' OR cmd LIKE 'DELETE %' THEN
+        IF SQLERRM <> 'cannot modify relation "cl_guard" provided by an extension' THEN RAISE; END IF;
+      ELSIF SQLERRM NOT LIKE '%catalogless%' THEN RAISE; END IF;
     END;
   END LOOP;
   FOREACH cmd IN ARRAY ARRAY[

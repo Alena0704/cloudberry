@@ -13,22 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Test-only module. LOAD uses the absolute path in the build tree.
-MODULES = catalogless_from_only
-NO_INSTALL = 1
-PSQL ?= $(bindir)/psql
-
-ifdef USE_PGXS
-PG_CONFIG ?= pg_config
-PGXS := $(shell $(PG_CONFIG) --pgxs)
-include $(PGXS)
-else
-subdir = gpcontrib/catalogless/test
-top_builddir = ../../..
-include $(top_builddir)/src/Makefile.global
-include $(top_srcdir)/contrib/contrib-global.mk
-endif
-
+# Use the same read-only provider as the independent core regression test.
+PSQL ?= psql
+srcdir := $(dir $(realpath $(lastword $(MAKEFILE_LIST))))
 .PHONY: check-hooks
-check-hooks: all
-	$(PSQL) -X -v ON_ERROR_STOP=1 -v provider="$(CURDIR)/catalogless_from_only$(DLSUFFIX)" -f "$(srcdir)/hooks.sql"
+check-hooks:
+	$(PSQL) -X -v ON_ERROR_STOP=1 -v provider=test_parse_relation_hooks -f "$(srcdir)hooks.sql"

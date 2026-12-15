@@ -39,34 +39,25 @@ SELECT x FROM gp_dist_random('cr_stage');
 ROLLBACK TO names;
 RELEASE names;
 
--- A function alone gets no row mark. Check the original locking clause
--- in its own query, even when the outer command has no locking clause.
+-- Reject locks on named sources at every query level.
 SAVEPOINT locks;
 WITH locked AS (
-  SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') f(i int, x int)
-  FOR UPDATE
+  SELECT * FROM cr_stage FOR UPDATE
 ) SELECT * FROM locked;
 ROLLBACK TO locks;
-INSERT INTO public.cr_stage
-  SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') f(i int, x int)
-  FOR SHARE;
+INSERT INTO public.cr_stage SELECT * FROM pg_temp.cr_stage FOR SHARE;
 ROLLBACK TO locks;
-INSERT INTO cr_stage
-  SELECT * FROM catalogless.catalogless_scan(0 + 1, 'cr_stage') f(i int, x int)
-  FOR NO KEY UPDATE;
+INSERT INTO cr_stage SELECT * FROM cr_stage FOR NO KEY UPDATE;
 ROLLBACK TO locks;
-SELECT * FROM (
-  SELECT * FROM ROWS FROM (generate_series(1, 1),
-    catalogless.catalogless_scan(1, 'cr_stage') AS (i int, x int))
-  FOR KEY SHARE
-) sub;
+SELECT * FROM (SELECT * FROM cr_stage FOR KEY SHARE) sub;
 ROLLBACK TO locks;
 PREPARE cr_lock(int) AS INSERT INTO public.cr_stage
-  SELECT * FROM catalogless.catalogless_scan($1, 'cr_stage') f(i int, x int)
-  FOR UPDATE;
+  SELECT * FROM cr_stage WHERE i = $1 FOR UPDATE;
 ROLLBACK TO locks;
 RELEASE locks;
 
+-- A direct call to the internal function follows core's function rules.
+SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') f(i int, x int) FOR SHARE;
 -- Ordinary functions stay usable. A lock on h does not apply to s.
 SELECT i FROM generate_series(1, 1) g(i) FOR SHARE;
 SELECT s.x FROM public.cr_stage h JOIN cr_stage s ON h.i = s.i FOR UPDATE OF h;

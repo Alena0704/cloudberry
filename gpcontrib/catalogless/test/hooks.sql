@@ -17,34 +17,34 @@
 -- run with the provider preloaded first, in which case omit the LOAD.
 BEGIN;
 SET LOCAL catalogless.enable = on;
-CREATE TABLE public.cl_hook_target(i int) DISTRIBUTED BY (i);
-INSERT INTO public.cl_hook_target VALUES (99);
-CREATE TEMP TABLE cl_hook_target WITH (catalogless) AS
+CREATE TABLE public.pr_read(i int) DISTRIBUTED BY (i);
+INSERT INTO public.pr_read VALUES (99);
+CREATE TEMP TABLE pr_read WITH (catalogless) AS
   SELECT 7 AS i DISTRIBUTED BY (i);
 
 \if :{?provider}
 LOAD :'provider';
 \endif
 
-INSERT INTO cl_hook_target VALUES (42);
+INSERT INTO pr_read VALUES (42);
 DO $$
 BEGIN
-  IF (SELECT array_agg(i ORDER BY i) FROM public.cl_hook_target) IS DISTINCT FROM ARRAY[99]
-     OR (SELECT array_agg(i ORDER BY i) FROM cl_hook_target) IS DISTINCT FROM ARRAY[7,42]
-     OR (SELECT array_agg(i) FROM cl_hook_alias) IS DISTINCT FROM ARRAY[99] THEN
+  IF (SELECT array_agg(i ORDER BY i) FROM public.pr_read) IS DISTINCT FROM ARRAY[99]
+     OR (SELECT array_agg(i ORDER BY i) FROM pr_read) IS DISTINCT FROM ARRAY[7,42]
+     OR (SELECT array_agg(i) FROM pr_shared) IS DISTINCT FROM ARRAY[99] THEN
     RAISE EXCEPTION 'a parser provider hid another provider or redirected the INSERT';
   END IF;
 
   BEGIN
-    DELETE FROM cl_hook_target;
+    DELETE FROM pr_read;
     RAISE EXCEPTION 'a missing target callback allowed a permanent DELETE';
   EXCEPTION WHEN feature_not_supported THEN
-    IF SQLERRM NOT LIKE '%catalogless temp table%' THEN RAISE; END IF;
+    IF SQLERRM <> 'cannot modify relation "pr_read" provided by an extension' THEN RAISE; END IF;
   END;
 
   BEGIN
-    PERFORM * FROM catalogless.catalogless_scan(0, 'cl_hook_target') f(i int) FOR SHARE;
-    RAISE EXCEPTION 'a missing lock callback bypassed the marker check';
+    PERFORM * FROM pr_read FOR SHARE;
+    RAISE EXCEPTION 'a second provider bypassed the row lock check';
   EXCEPTION WHEN feature_not_supported THEN
     IF SQLERRM NOT LIKE '%catalogless temp table%' THEN RAISE; END IF;
   END;

@@ -241,61 +241,12 @@ resolve_from(ParseState *pstate, const RangeVar *rv, Node **replacement)
 	return true;
 }
 
-#ifndef register_parse_relation_hooks
-/* Only a catalogless target can take over analysis of the entire command. */
-static Query *
-transform_target(ParseState *pstate, const RangeVar *rv,
-				 CmdType command, const Node *stmt)
-{
-	TempResultEntry *entry = resolve_relation(rv);
-
-	if (!entry)
-		return NULL;
-
-	if (command == CMD_INSERT)
-		return CataloglessTransformInsert(pstate, (const InsertStmt *) stmt);
-
-	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					errmsg("\"%s\" is a catalogless temp table", rv->relname),
-					errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE."),
-					parser_errposition(pstate, rv->location)));
-	return NULL;
-}
-
-/*
- * An explicit marker call has no RangeVar.  The parser still knows which
- * functions the lock covers here, even inside a CTE or INSERT source.
- * Check the function OID before parameters or expressions become constants.
- */
-static void
-check_function_lock(ParseState *pstate, const RangeTblEntry *rte,
-					const LockingClause *clause)
-{
-	ListCell   *lc;
-
-	foreach(lc, rte->functions)
-	{
-		RangeTblFunction *rtfunc = lfirst_node(RangeTblFunction, lc);
-
-		if (is_scan_marker(rtfunc->funcexpr))
-			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							errmsg("SELECT FOR UPDATE/SHARE cannot be applied to a catalogless temp table")));
-	}
-}
-
-#endif
-
 void
 CataloglessRegisterParser(void)
 {
 	static ParseRelationHooks hooks = {
 		.resolveFrom = resolve_from,
-#ifdef register_parse_relation_hooks
 		.transformInsert = CataloglessTransformInsert
-#else
-		.transformTarget = transform_target,
-		.checkFunctionLock = check_function_lock
-#endif
 	};
 
 	register_parse_relation_hooks(&hooks);

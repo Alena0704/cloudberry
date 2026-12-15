@@ -301,16 +301,14 @@ SAVEPOINT dml;
 INSERT INTO cl_readonly VALUES (2);
 ROLLBACK TO dml;
 UPDATE cl_readonly SET id=2;
-ERROR:  "cl_readonly" is a catalogless temp table
+ERROR:  cannot modify relation "cl_readonly" provided by an extension
 LINE 1: UPDATE cl_readonly SET id=2;
                ^
-DETAIL:  Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.
 ROLLBACK TO dml;
 DELETE FROM cl_readonly;
-ERROR:  "cl_readonly" is a catalogless temp table
+ERROR:  cannot modify relation "cl_readonly" provided by an extension
 LINE 1: DELETE FROM cl_readonly;
                     ^
-DETAIL:  Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.
 ROLLBACK TO dml;
 TRUNCATE cl_readonly;
 ERROR:  "cl_readonly" is a catalogless temp table
