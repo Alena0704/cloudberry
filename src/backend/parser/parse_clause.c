@@ -608,6 +608,21 @@ transformRangeSubselect(ParseState *pstate, RangeSubselect *r)
 }
 
 
+/* Look up a replacement without modifying the caller's RangeVar. */
+static Node *
+getRelationReplacement(ParseState *pstate, const RangeVar *rv)
+{
+	Node	   *replacement;
+
+	if (!parse_relation_hooks || !parse_relation_hooks->transformFrom)
+		return NULL;
+
+	replacement = parse_relation_hooks->transformFrom(pstate, rv);
+	if (replacement && (replacement == (const Node *) rv || IsA(replacement, Query)))
+		elog(ERROR, "parse_relation_hooks returned an invalid FROM item");
+	return replacement;
+}
+
 /*
  * transformRangeFunction --- transform a function call appearing in FROM
  */
@@ -670,6 +685,18 @@ transformRangeFunction(ParseState *pstate, RangeFunction *r)
 					qualified_name_list = stringToQualifiedNameList(strVal(&arg_val->val), NULL);
 					rel = makeRangeVarFromNameList(qualified_name_list);
 					rel->location = arg_val->location;
+
+					/*
+					 * forceDistRandom requires an actual relation.  Never
+					 * silently bypass a provider and scan a namesake.
+					 */
+					if (getRelationReplacement(pstate, rel))
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("%s requires a catalog relation", GP_DIST_RANDOM_NAME),
+								 errdetail("A parser extension handles relation \"%s\".", rel->relname),
+								 errhint("Specify the schema of the intended catalog relation."),
+								 parser_errposition(pstate, rel->location)));
 
 					rte = addRangeTableEntry(pstate, rel, r->alias, false, true);
 
@@ -1286,21 +1313,15 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 		/* Check if it's a CTE or tuplestore reference */
 		nsitem = getNSItemForSpecialRelationTypes(pstate, rv);
 
-		if (!nsitem && parse_relation_hooks && parse_relation_hooks->transformFrom)
+		if (!nsitem)
 		{
-			Node	   *replacement = parse_relation_hooks->transformFrom(pstate, rv);
+			Node	   *replacement = getRelationReplacement(pstate, rv);
 
 			if (replacement)
-			{
-				if (replacement == n || IsA(replacement, Query))
-					elog(ERROR, "parse_relation_hooks returned an invalid FROM item");
 				return transformFromClauseItem(pstate, replacement, top_nsitem, namespace);
-			}
-		}
 
-		/* if not found above, must be a table reference */
-		if (!nsitem)
 			nsitem = transformTableEntry(pstate, rv);
+		}
 
 		*top_nsitem = nsitem;
 		*namespace = list_make1(nsitem);

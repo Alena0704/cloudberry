@@ -24,6 +24,8 @@
  * transformFrom runs after CTE and ENR resolution, before catalog lookup.
  * Return a new raw FROM item (e.g. RangeFunction) or NULL to fall through.
  * Avoid cycles since the parser analyzes the replacement recursively.
+ * gp_dist_random also checks its relation name here.  It requires a catalog
+ * relation and rejects replacements to avoid scanning a hidden table.
  *
  * transformTarget runs before INSERT, UPDATE, DELETE or MERGE analysis.
  * ENRs still take precedence.  Return NULL for normal analysis, or an
