@@ -145,17 +145,25 @@ row_buffer(CataloglessState *state, Size size)
 	if (unlikely(size > state->row_capacity))
 	{
 		MemoryContext context = state->css.ss.ps.state->es_query_cxt;
+		Size		capacity;
 
 		if (!AllocSizeIsValid(size))
 			elog(ERROR, "invalid catalogless row size %zu", size);
-		if (state->row)
-			pfree(state->row);
 		/* Avoid rounding a large value up by hundreds of megabytes. */
 		if (size > 1024 * 1024)
-			state->row_capacity = Min(TYPEALIGN(1024 * 1024, size), MaxAllocSize);
+			capacity = Min(TYPEALIGN(1024 * 1024, size), MaxAllocSize);
 		else
-			state->row_capacity = pg_nextpower2_size_t(size);
-		state->row = MemoryContextAlloc(context, state->row_capacity);
+			capacity = pg_nextpower2_size_t(size);
+
+		/* Release the old row first and leave an empty buffer on OOM. */
+		if (state->row)
+		{
+			pfree(state->row);
+			state->row = NULL;
+			state->row_capacity = 0;
+		}
+		state->row = MemoryContextAlloc(context, capacity);
+		state->row_capacity = capacity;
 		/* MinimalTuple padding is omitted from the stream. */
 		memset(state->row, 0, MINIMAL_TUPLE_DATA_OFFSET);
 	}
