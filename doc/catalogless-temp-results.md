@@ -72,12 +72,17 @@ catalog entries are tested. VACUUM runtime and long-term bloat are unmeasured.
 
 ## Statement analysis and execution
 
-The extension registers one `ParseRelationHooks` structure through
-`parse_relation_hooks`. Each optional method has its own return type.
+Each extension registers its own `ParseRelationHooks` structure with
+`register_parse_relation_hooks`. The backend keeps a list and consults
+the newest registration first. Missing methods and declined names fall
+through to the next provider. A source-only provider therefore cannot
+hide an earlier provider's DML or lock checks. The first matching provider
+handles the source or target. All registered lock checks run unless one
+raises an error.
 
 * For a table in `FROM`, the parser first looks for a visible CTE or
   query-local ephemeral named relation. If neither matches, it passes the
-  `RangeVar` to `transformFrom`, which returns a raw FROM item. For example,
+  `RangeVar` to `resolveFrom`, which can supply a raw FROM item. For example,
   `FROM stage AS s` can become `FROM catalogless.catalogless_scan(42, 'stage')
   AS s(id integer, k integer)`. The parser analyzes this new `RangeFunction`
   just like a function in SQL. It handles joins, nested queries, CTE scopes
@@ -95,14 +100,13 @@ The extension registers one `ParseRelationHooks` structure through
   in CTEs, INSERT sources and subqueries even before parameter binding.
   A lock targeting a separate heap table leaves the function untouched.
 
-If the name does not match, the extension calls the previous hook, if any.
-A null result continues normal analysis. The special parser path for
-`gp_dist_random` also asks the provider about its argument. It can only
-mark a real relation for a segment scan, so it rejects a replacement and
-leaves explicitly qualified catalog relations accessible.
+For `gp_dist_random`, the parser calls `resolveFrom` with a null output
+pointer. Catalogless only resolves the name in this mode. It builds no
+function call and performs no access or locking checks on the virtual
+table. A match produces the catalog-relation error before core can open a
+hidden table, including inside a stored definition.
 
-A qualified
-`pg_temp.stage` or the session's actual temporary schema name can be used
+A qualified `pg_temp.stage` or the session's actual temporary schema name can be used
 in FROM. Use `stage.id` or an alias for columns.
 Three-part column names such as `pg_temp.stage.id` are unsupported. When
 combining `stage` and `public.stage`, give them distinct aliases. Error hints
@@ -203,8 +207,9 @@ command reached that writer.
 
 ## Server changes and limits
 
-The hook is declared in `parser/parse_relation.h`. Its call sites are in
-`parse_clause.c` for sources and `analyze.c` for targets and locks. The planner sees
+The registry is private to `parse_relation.c`. Its API is declared in
+`parser/parse_relation.h`. The parser dispatches source lookups from
+`parse_clause.c` and target and lock checks from `analyze.c`. The planner sees
 an ordinary `RTE_FUNCTION` and needs no new relation kind or path handling.
 The MPP plan mutator in cdbplan.c copies CustomScan children and private
 data. In fd.c, FileWrite releases unused workfile reservations immediately

@@ -19,10 +19,10 @@ limitations under the License.
 
 Load `catalogless` through `shared_preload_libraries` on the coordinator
 and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
-in the target database. The server must include the typed `parse_relation_hooks`
-interface and the MPP plan and workfile fixes used by this extension.
-Build and install the server and module together on every node. The
-earlier single-callback binary is incompatible with this parser API.
+in the target database. The server must include the relation hook registry
+(`register_parse_relation_hooks`) and the MPP plan and workfile fixes.
+Build and install the server and module together on every node. Rebuild any
+other modules built against the earlier global `parse_relation_hooks` pointer.
 
 For an upgrade from 1.0 or 1.1, install the library and SQL scripts on all
 nodes, restart the cluster, then run `ALTER EXTENSION catalogless UPDATE TO
@@ -122,6 +122,23 @@ a catalogless `stage`, the following lookups can differ from `FROM stage`.
 | `'pg_temp.stage'::regclass` | Error `42P01` | Error `42P01` |
 | `to_regclass('pg_temp.stage')` | `NULL` | `NULL` |
 
+This also applies to `pg_relation_size('stage')` and
+`has_table_privilege('stage', 'SELECT')`. Both consult `public.stage` in the
+example above and report a missing relation if there is no catalog match.
+A privilege check on that name says nothing about the catalogless table.
+The extension checks ownership when a query accesses a catalogless result.
+
+**SQL parsed on a segment** has no access to the coordinator's session
+registry. A function running on a segment (QE) that issues its own SQL
+through SPI can resolve `stage` to a catalog table of the same name or
+receive an error, subject to normal segment access restrictions. For
+example, suppose a catalogless `stage` contains 7 and a replicated
+`public.stage` contains 99. A PL/pgSQL function running
+`EXECUTE 'SELECT i FROM stage' INTO n` can see 7 on the coordinator and 99
+on each segment. Read catalogless rows in the coordinator's query and pass
+their values as function arguments. Schema-qualify ordinary tables in SPI
+code.
+
 Use `CREATE TEMP TABLE IF NOT EXISTS` for conditional creation. Testing
 `to_regclass()` first can miss a catalogless table or find a permanent one.
 
@@ -219,6 +236,15 @@ of user-issued PREPARE TRANSACTION. The workfile test checks retained byte
 charges and rollback after failed appends. The relation test exercises
 CTE shadowing, qualified names, MERGE, prepared INSERT after recreation
 and direct marker calls in stored definitions.
+
+To test multiple parser registrations, run
+`make -C gpcontrib/catalogless/test check-hooks` as a database superuser
+against a local development cluster with the extension installed. The test
+loads a FROM-only module from the build directory, which must be accessible
+at the same path on every node. It checks that an INSERT reaches the
+catalogless table and leaves the permanent namesake untouched. To reverse
+the order, preload the test library before `catalogless` on all nodes and
+run `psql -X -v ON_ERROR_STOP=1 -f gpcontrib/catalogless/test/hooks.sql`.
 
 To check interaction with Anser, use a three-segment cluster with
 `anser.enable = on` and preload `anser` before `catalogless` on all nodes.
