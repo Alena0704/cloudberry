@@ -26,18 +26,23 @@ CREATE TEMP TABLE pr_read WITH (catalogless) AS
 LOAD :'provider';
 \endif
 
-INSERT INTO pr_read VALUES (42);
 DO $$
 BEGIN
+  BEGIN
+    INSERT INTO pr_read VALUES (42);
+    RAISE EXCEPTION 'the second provider allowed INSERT';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM <> 'cannot modify relation "pr_read" provided by an extension' THEN RAISE; END IF;
+  END;
   IF (SELECT array_agg(i ORDER BY i) FROM public.pr_read) IS DISTINCT FROM ARRAY[99]
-     OR (SELECT array_agg(i ORDER BY i) FROM pr_read) IS DISTINCT FROM ARRAY[7,42]
+     OR (SELECT array_agg(i ORDER BY i) FROM pr_read) IS DISTINCT FROM ARRAY[7]
      OR (SELECT array_agg(i) FROM pr_shared) IS DISTINCT FROM ARRAY[99] THEN
     RAISE EXCEPTION 'a parser provider hid another provider or redirected the INSERT';
   END IF;
 
   BEGIN
     DELETE FROM pr_read;
-    RAISE EXCEPTION 'a missing target callback allowed a permanent DELETE';
+    RAISE EXCEPTION 'the second provider allowed DELETE';
   EXCEPTION WHEN feature_not_supported THEN
     IF SQLERRM <> 'cannot modify relation "pr_read" provided by an extension' THEN RAISE; END IF;
   END;

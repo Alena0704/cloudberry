@@ -31,23 +31,8 @@ EXPLAIN SELECT 1 / 0 FROM cls;
 SHOW gp_enable_direct_dispatch;
 RESET gp_enable_direct_dispatch;
 PREPARE cls_read AS SELECT array_agg(i ORDER BY i) FROM cls;
-PREPARE cls_add(int) AS INSERT INTO cls VALUES ($1);
-EXECUTE cls_read;
-EXECUTE cls_add(4);
-EXECUTE cls_read;
-INSERT INTO cls SELECT i + 4 FROM cls;
 EXECUTE cls_read;
 SELECT to_regclass('pg_temp.cls') IS NULL;
-
--- Only the suffix added in this transaction is lost.
-BEGIN;
-INSERT INTO cls VALUES (9);
-SAVEPOINT s;
-INSERT INTO cls VALUES (10);
-RELEASE s;
-EXECUTE cls_read;
-ROLLBACK;
-EXECUTE cls_read;
 
 -- Undo a top-level DROP and a new identity, including a released subxact.
 BEGIN;
@@ -61,10 +46,8 @@ SAVEPOINT s;
 DROP TABLE cls;
 RELEASE s;
 ROLLBACK;
-EXECUTE cls_add(9);
 EXECUTE cls_read;
 DEALLOCATE cls_read;
-DEALLOCATE cls_add;
 
 -- A held portal materializes the remainder at commit.
 BEGIN;
@@ -107,7 +90,7 @@ DROP TABLE cls_heap;
 
 -- The coordinator rejects user PREPARE before the pre-prepare callback.
 BEGIN;
-INSERT INTO cls VALUES (88);
+CREATE TEMP TABLE cls_2pc WITH (catalogless) AS SELECT * FROM cls DISTRIBUTED BY (i);
 PREPARE TRANSACTION 'catalogless_session_prepare';
 ROLLBACK;
 SELECT count(*), sum(i) FROM cls;
@@ -127,16 +110,7 @@ COMMIT;
 SELECT count(*), sum(i) FROM cls_keep;
 EXECUTE cls_empty_read;
 SELECT * FROM cls_short;
-BEGIN;
-INSERT INTO cls_empty SELECT * FROM cls_empty;
-INSERT INTO cls_empty VALUES (10), (11);
-EXECUTE cls_empty_read;
-ROLLBACK;
-EXECUTE cls_empty_read;
-BEGIN;
 INSERT INTO cls_empty VALUES (12);
-EXECUTE cls_empty_read;
-COMMIT;
 EXECUTE cls_empty_read;
 DEALLOCATE cls_empty_read;
 
@@ -160,8 +134,6 @@ SET catalogless.enable = on;
 BEGIN;
 DISCARD TEMP;
 ROLLBACK;
-SELECT count(*) FROM cls;
-INSERT INTO cls VALUES (10);
 SELECT count(*) FROM cls;
 DISCARD TEMP;
 CREATE TEMP TABLE cls WITH (catalogless) AS SELECT 20 AS i DISTRIBUTED REPLICATED;

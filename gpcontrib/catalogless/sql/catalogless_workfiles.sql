@@ -13,7 +13,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- All appends use one inter-transaction workfile on each participating segment.
+-- A CTAS owns one workfile set per participating segment.
 SET optimizer = off;
 SET catalogless.enable = on;
 CREATE FUNCTION clw_entries() RETURNS SETOF record
@@ -29,29 +29,10 @@ GROUP BY segid;
 
 SET gp_workfile_limit_files_per_query = 1;
 BEGIN;
-CREATE TEMP TABLE clw WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED REPLICATED;
-DO $$ BEGIN
-  FOR i IN 2..40 LOOP INSERT INTO clw VALUES (i); END LOOP;
-END $$;
-SELECT bool_and(sets = 1 AND files = 1 AND bytes > 0) AS one_set_for_all_batches
+CREATE TEMP TABLE clw WITH (catalogless) AS
+SELECT id FROM generate_series(1,40) id DISTRIBUTED REPLICATED;
+SELECT bool_and(sets = 1 AND files = 1 AND bytes > 0) AS one_set_per_segment
 FROM clw_usage;
-DO $$ DECLARE before_bytes bigint;
-BEGIN
-  SELECT sum(bytes) INTO before_bytes FROM clw_usage;
-  BEGIN
-    INSERT INTO clw VALUES (41), (42);
-    RAISE EXCEPTION 'rollback append';
-  EXCEPTION WHEN raise_exception THEN NULL;
-  END;
-  IF before_bytes IS NULL OR before_bytes IS DISTINCT FROM (SELECT sum(bytes) FROM clw_usage) THEN
-    RAISE EXCEPTION 'workfile bytes did not return to the saved value';
-  END IF;
-END $$;
-SAVEPOINT tail;
-INSERT INTO clw VALUES (41);
-ROLLBACK TO tail;
-RELEASE tail;
-SELECT bool_and(sets = 1 AND files = 1) AS tail_charge_released FROM clw_usage;
 SELECT count(*) = 40 AND sum(id) = 820 AS rows_preserved FROM clw;
 SAVEPOINT drop_outer;
 SAVEPOINT drop_inner;
@@ -69,12 +50,11 @@ RESET gp_workfile_limit_files_per_query;
 SET gp_workfile_limit_per_query = '32kB';
 BEGIN;
 CREATE TEMP TABLE clw WITH (catalogless) AS
-SELECT repeat('x',10000) AS payload DISTRIBUTED REPLICATED;
-INSERT INTO clw SELECT repeat('x',10000);
-INSERT INTO clw SELECT repeat('x',10000);
+SELECT repeat('x',10000) AS payload FROM generate_series(1,3) DISTRIBUTED REPLICATED;
 DO $$ BEGIN
   BEGIN
-    INSERT INTO clw SELECT repeat('x',10000);
+    CREATE TEMP TABLE clw_over WITH (catalogless) AS
+    SELECT repeat('x',40000) AS payload DISTRIBUTED REPLICATED;
     RAISE EXCEPTION 'byte limit was not enforced';
   EXCEPTION WHEN insufficient_resources THEN
     RAISE NOTICE 'retained byte count enforced';
@@ -89,12 +69,11 @@ RESET gp_workfile_limit_per_query;
 SET temp_file_limit = '32kB';
 BEGIN;
 CREATE TEMP TABLE clw WITH (catalogless) AS
-SELECT repeat('x',10000) AS payload DISTRIBUTED REPLICATED;
-INSERT INTO clw SELECT repeat('x',10000);
-INSERT INTO clw SELECT repeat('x',10000);
+SELECT repeat('x',10000) AS payload FROM generate_series(1,3) DISTRIBUTED REPLICATED;
 DO $$ BEGIN
   BEGIN
-    INSERT INTO clw SELECT repeat('x',10000);
+    CREATE TEMP TABLE clw_over WITH (catalogless) AS
+    SELECT repeat('x',40000) AS payload DISTRIBUTED REPLICATED;
     RAISE EXCEPTION 'temp_file_limit was not enforced';
   EXCEPTION WHEN configuration_limit_exceeded THEN
     RAISE NOTICE 'retained temp_file_limit enforced';
@@ -108,26 +87,15 @@ SELECT repeat('x',30000) AS payload DISTRIBUTED REPLICATED;
 SELECT sum(length(payload)) = 30000 AS drop_released_temp_charge FROM clw;
 ROLLBACK;
 RESET temp_file_limit;
--- Keep charges across COMMIT. A failed append cannot spend or release
--- the previously committed prefix. A rolled-back DROP keeps it as well.
-SET gp_workfile_limit_per_query = '32kB';
+-- A failed second CTAS or an aborted DROP must preserve committed charges.
 CREATE TEMP TABLE clw_session WITH (catalogless) AS
 SELECT repeat('x', 20000) AS payload DISTRIBUTED REPLICATED;
-DO $$
-BEGIN
-  BEGIN
-    INSERT INTO clw_session SELECT repeat('y', 20000);
-    RAISE EXCEPTION 'workfile charge was lost at COMMIT';
-  EXCEPTION WHEN insufficient_resources THEN
-    RAISE NOTICE 'committed workfile charge enforced';
-  END;
-END $$;
-RESET gp_workfile_limit_per_query;
 SET temp_file_limit = '32kB';
 DO $$
 BEGIN
   BEGIN
-    INSERT INTO clw_session SELECT repeat('y', 20000);
+    CREATE TEMP TABLE clw_over WITH (catalogless) AS
+    SELECT repeat('y', 20000) AS payload DISTRIBUTED REPLICATED;
     RAISE EXCEPTION 'temp file charge was lost at COMMIT';
   EXCEPTION WHEN configuration_limit_exceeded THEN
     RAISE NOTICE 'committed temp file charge enforced';
@@ -137,11 +105,10 @@ RESET temp_file_limit;
 BEGIN;
 DROP TABLE clw_session;
 ROLLBACK;
-INSERT INTO clw_session VALUES ('ok');
 DO $$
 BEGIN
-  IF (SELECT sum(length(payload)) FROM clw_session) IS DISTINCT FROM 20002 OR
-     (SELECT bool_and(files = 1 AND bytes BETWEEN 20002 AND 21000)
+  IF (SELECT sum(length(payload)) FROM clw_session) IS DISTINCT FROM 20000 OR
+     (SELECT bool_and(files = 1 AND bytes BETWEEN 20000 AND 21000)
         FROM clw_usage) IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'unexpected workfile accounting after rollback';
   END IF;

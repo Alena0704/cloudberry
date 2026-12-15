@@ -14,7 +14,7 @@
 # limitations under the License.
 
 MODULE_big = catalogless
-OBJS = src/init.o src/nodes.o src/registry.o src/storage.o src/parse.o src/insert.o \
+OBJS = src/init.o src/nodes.o src/registry.o src/storage.o src/parse.o \
 	src/scan.o src/execution.o src/utility.o
 EXTENSION = catalogless
 DATA = catalogless--1.0.sql catalogless--1.0--1.1.sql \

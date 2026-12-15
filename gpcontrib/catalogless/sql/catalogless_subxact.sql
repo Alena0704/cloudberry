@@ -13,7 +13,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- Transactional catalogless metadata and immutable batch tails on QD and QEs.
+-- Transactional catalogless names and immutable files on QD and QEs.
 SET optimizer = off;
 SET catalogless.enable = on;
 BEGIN;
@@ -23,24 +23,20 @@ CREATE TEMP TABLE cs WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED BY (id);
 PREPARE cs_read AS SELECT array_agg(id ORDER BY id) FROM cs;
 EXECUTE cs_read;
 SAVEPOINT outer_save;
-INSERT INTO cs VALUES (2);
+DROP TABLE cs;
+CREATE TEMP TABLE cs WITH (catalogless) AS SELECT 2 AS id DISTRIBUTED BY (id);
 SAVEPOINT inner_save;
-INSERT INTO cs VALUES (3);
+DROP TABLE cs;
+CREATE TEMP TABLE cs WITH (catalogless) AS SELECT 3 AS id DISTRIBUTED BY (id);
 EXECUTE cs_read;
 RELEASE inner_save;
 ROLLBACK TO outer_save;
 EXECUTE cs_read;
--- Reusing the tail's sequence must not revalidate a plan from an aborted state.
-INSERT INTO cs VALUES (4);
-EXECUTE cs_read;
-ROLLBACK TO outer_save;
-EXECUTE cs_read;
 RELEASE outer_save;
 
--- A pre-existing cursor sees its old prefix across append and rollback.
+-- An outer cursor survives the rollback of an inner cursor.
 DECLARE cs_old CURSOR FOR SELECT id FROM cs;
 SAVEPOINT cursor_save;
-INSERT INTO cs VALUES (5);
 DECLARE cs_aborted CURSOR FOR SELECT id FROM cs ORDER BY id;
 FETCH ALL FROM cs_aborted;
 ROLLBACK TO cursor_save;
@@ -63,8 +59,7 @@ DROP TABLE cs_cursor;
 -- A dropped result can coexist with a new result having the same name.
 SAVEPOINT drop_save;
 DROP TABLE cs;
-CREATE TEMP TABLE cs WITH (catalogless) AS SELECT 99 AS id DISTRIBUTED BY (id);
-INSERT INTO cs VALUES (100);
+CREATE TEMP TABLE cs WITH (catalogless) AS SELECT id FROM cs_source WHERE id >= 99 DISTRIBUTED BY (id);
 EXECUTE cs_read;
 ROLLBACK TO drop_save;
 EXECUTE cs_read;
@@ -92,7 +87,7 @@ END $$;
 SAVEPOINT create_save;
 CREATE TEMP TABLE cs_new WITH (catalogless) AS SELECT 8 AS id DISTRIBUTED REPLICATED;
 SAVEPOINT create_nested;
-INSERT INTO cs_new VALUES (9);
+DROP TABLE cs_new;
 RELEASE create_nested;
 ROLLBACK TO create_save;
 -- The aborted CREATE must release its name and all writer files.
@@ -100,20 +95,18 @@ CREATE TEMP TABLE cs_new WITH (catalogless) AS SELECT 10 AS id DISTRIBUTED RANDO
 RELEASE create_save;
 SELECT count(*) = 1 AS create_after_rollback_ok, sum(id) = 10 AS restored_rows_ok FROM cs_new;
 
--- Internal subtransactions on writer QEs must restore partial writes as well.
+-- Failed CTAS must clean up all segments and allow reuse of the name.
 DO $$
 BEGIN
   BEGIN
-    INSERT INTO cs SELECT id + 10 FROM cs_source;
-    RAISE EXCEPTION 'discard this append';
-  EXCEPTION WHEN raise_exception THEN NULL;
-  END;
-  BEGIN
-    INSERT INTO cs SELECT id / (id - 75) FROM cs_source;
+    CREATE TEMP TABLE cs_failed WITH (catalogless) AS
+      SELECT id / (id - 75) AS v FROM cs_source DISTRIBUTED RANDOMLY;
+    RAISE EXCEPTION 'expected a failed CTAS';
   EXCEPTION WHEN division_by_zero THEN NULL;
   END;
-  INSERT INTO cs VALUES (6);
+  CREATE TEMP TABLE cs_failed WITH (catalogless) AS SELECT 6 AS id DISTRIBUTED REPLICATED;
 END $$;
+SELECT * FROM cs_failed;
 EXECUTE cs_read;
 DO $$
 BEGIN
@@ -135,31 +128,20 @@ SELECT * FROM cs_new;
 DEALLOCATE cs_read;
 COMMIT;
 
--- A cached INSERT is a utility node with INSERT status, including EXCEPTION.
-BEGIN;
-CREATE TEMP TABLE cs_loop WITH (catalogless) AS SELECT 0 AS id DISTRIBUTED BY (id);
+-- Repeated internal subtransactions must restore the original binding.
 DO $$
-DECLARE n bigint;
 BEGIN
   FOR i IN 1..16 LOOP
     BEGIN
-      INSERT INTO cs_loop VALUES (i);
-      GET DIAGNOSTICS n = ROW_COUNT;
-      IF n <> 1 THEN RAISE EXCEPTION 'incorrect INSERT status'; END IF;
-      IF i % 2 = 0 THEN RAISE division_by_zero; END IF;
+      DROP TABLE cs;
+      CREATE TEMP TABLE cs WITH (catalogless) AS SELECT i AS id DISTRIBUTED BY (id);
+      RAISE division_by_zero;
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    IF (SELECT id FROM cs) IS DISTINCT FROM 1 THEN
+      RAISE EXCEPTION 'lost original result after rollback %', i;
+    END IF;
   END LOOP;
 END $$;
-SELECT array_agg(id ORDER BY id) = ARRAY[0,1,3,5,7,9,11,13,15] AS loop_rollback_ok FROM cs_loop;
--- More than the old 1,024-batch limit, without growing the scan plan.
-DO $$ BEGIN
-  FOR i IN 1..1100 LOOP
-    INSERT INTO cs_loop SELECT i WHERE false;
-  END LOOP;
-END $$;
-INSERT INTO cs_loop VALUES (17);
-SELECT count(*) = 10 AS many_batches_ok, sum(id) = 81 AS batch_contents_ok FROM cs_loop;
-ROLLBACK;
 RESET optimizer;
 RESET catalogless.enable;

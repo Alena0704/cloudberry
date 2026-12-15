@@ -312,7 +312,8 @@ refresh_plan(Node *node, void *arg)
 			TempResultEntry *entry = TempResultLookupId(strVal(linitial(scan->custom_private)),
 														intVal(lsecond(scan->custom_private)));
 
-			lfirst(list_nth_cell(scan->custom_private, 2)) = makeInteger(entry->nbatches);
+			/* ON COMMIT DELETE ROWS can empty a previously planned scan. */
+			lfirst(list_nth_cell(scan->custom_private, 2)) = makeBoolean(entry->rowcount > 0);
 			TempResultAcquireRef(entry->name, entry->vid, context->pins);
 		}
 	}

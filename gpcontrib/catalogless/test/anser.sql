@@ -80,10 +80,9 @@ BEGIN
     END IF;
     EXECUTE 'CREATE TEMP TABLE cl_saved WITH (catalogless) AS ' || source ||
             ' DISTRIBUTED BY (id)';
-    EXECUTE 'INSERT INTO cl_saved ' || source;
     EXECUTE 'SELECT count(matched) FROM cl_saved' INTO matched;
-    IF matched <> 32000 THEN
-      RAISE EXCEPTION 'wrong match count after CTAS and INSERT (%)', matched;
+    IF matched <> 16000 THEN
+      RAISE EXCEPTION 'wrong match count after CTAS (%)', matched;
     END IF;
     DROP TABLE cl_saved;
   END LOOP;

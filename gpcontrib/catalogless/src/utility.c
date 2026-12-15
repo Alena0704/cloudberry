@@ -30,9 +30,7 @@
 #include "commands/defrem.h"
 #include "commands/explain.h"
 #include "commands/extension.h"
-#include "commands/prepare.h"
 #include "executor/executor.h"
-#include "parser/parse_type.h"
 #include "utils/lsyscache.h"
 #include "fmgr.h"
 #include "miscadmin.h"
@@ -134,15 +132,17 @@ max_node_id(Node *node, void *arg)
 }
 
 static void
-run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
-		  bool append, bool spi, const char *text, ParamListInfo params,
-		  QueryEnvironment *queryEnv, QueryCompletion *qc)
+run_ctas(CreateTableAsStmt *ctas, const char *text, ParamListInfo params,
+		 QueryEnvironment *queryEnv, QueryCompletion *qc)
 {
+	IntoClause *into = ctas->into;
+	Query	   *query;
+	int32		vid;
 	List	   *rewritten;
 	PlannedStmt *plan;
 	QueryDesc  *desc;
 	TupleDesc	storedesc;
-	TempResultEntry *entry = NULL;
+	TempResultEntry *entry;
 	GpPolicy   *policy;
 	ListCell   *lc;
 	int			i;
@@ -150,15 +150,9 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 	uint64		count;
 	bool		saved_write = catalogless_planning_write;
 
-	PreventCommandIfParallelMode(append ? "INSERT" : "CREATE TABLE AS");
-	if (append)
-	{
-		entry = TempResultLookupId(relation->relname, vid);
-		TempResultPrepareAppend(entry);
-	}
-	else
-		vid = TempResultAssignId();
-	query = copyObject(query);
+	PreventCommandIfParallelMode("CREATE TABLE AS");
+	vid = TempResultAssignId();
+	query = copyObject(castNode(Query, ctas->query));
 	rewritten = QueryRewrite(query);
 	if (list_length(rewritten) != 1)
 		elog(ERROR, "unexpected catalogless source rewrite result");
@@ -175,31 +169,21 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 	}
 	PG_END_TRY();
 	storedesc = ExecCleanTypeFromTL(plan->planTree->targetlist);
-	if (into)
-	{
-		lc = list_head(into->colNames);
-		for (i = 0; i < storedesc->natts && lc; i++, lc = lnext(into->colNames, lc))
-			namestrcpy(&TupleDescAttr(storedesc, i)->attname, strVal(lfirst(lc)));
-		if (lc)
-			ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("too many column names were specified")));
-	}
+	lc = list_head(into->colNames);
+	for (i = 0; i < storedesc->natts && lc; i++, lc = lnext(into->colNames, lc))
+		namestrcpy(&TupleDescAttr(storedesc, i)->attname, strVal(lfirst(lc)));
+	if (lc)
+		ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("too many column names were specified")));
 	CheckAttributeNamesTypes(storedesc, RELKIND_RELATION, 0);
 	policy = plan->intoPolicy;
 	if (Gp_role == GP_ROLE_UTILITY && !policy)
 		policy = makeGpPolicy(POLICYTYPE_ENTRY, 0, -1);
-	if (append)
-	{
-		if (!equalTupleDescs(storedesc, entry->tupdesc, false) || !GpPolicyEqual(policy, entry->policy))
-			elog(ERROR, "catalogless INSERT target metadata changed");
-	}
-	else
-		entry = TempResultRegister(relation->relname, vid, storedesc, policy, into->onCommit);
-	TempResultBeginWrite(entry);
+	entry = TempResultRegister(into->rel->relname, vid, storedesc, policy, into->onCommit);
 	exec_init_plan_tree_base(&nodeids.base, plan);
 	max_node_id((Node *) plan->planTree, &nodeids);
 	foreach(lc, plan->subplans)
 		max_node_id(lfirst(lc), &nodeids);
-	plan->planTree = (Plan *) CataloglessMakeWriter(plan->planTree, entry, append);
+	plan->planTree = (Plan *) CataloglessMakeWriter(plan->planTree, entry);
 	plan->planTree->plan_node_id = nodeids.maxid + 1;
 	/* The source already has a writer slice and the required distribution. */
 	plan->intoClause = NULL;
@@ -223,7 +207,7 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 		 * A later SPI query can run even on a segment outside this policy.
 		 * Install its name guard in the same distributed transaction.
 		 */
-		if (!append && policy->numsegments < getgpsegmentCount())
+		if (policy->numsegments < getgpsegmentCount())
 		{
 			char	   *command = psprintf("SELECT catalogless.catalogless_reserve_internal(%s, %d, %d, %d)",
 										quote_literal_cstr(entry->name), entry->vid,
@@ -232,11 +216,10 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 			CdbDispatchCommand(command, DF_CANCEL_ON_ERROR | DF_NEED_TWO_PHASE | DF_WITH_SNAPSHOT, NULL);
 			pfree(command);
 		}
-		TempResultPublish(entry);
-		entry->rowcount += count;
+		TempResultPublish(entry, count);
 	}
 	if (qc)
-		SetQueryCompletion(qc, append && !spi ? CMDTAG_INSERT : CMDTAG_SELECT, count);
+		SetQueryCompletion(qc, CMDTAG_SELECT, count);
 	FreeQueryDesc(desc);
 	PopActiveSnapshot();
 	FreeTupleDesc(storedesc);
@@ -296,17 +279,6 @@ catalogless_discard_internal(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
-/* end spans all file components and advances only after the marker is flushed. */
-static int64
-local_table_size(const TempResultEntry *entry)
-{
-	if (entry->broken)
-		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						errmsg("cannot determine size of catalogless temp table \"%s\" after a storage error",
-							   entry->name)));
-	return entry->end;
-}
-
 PG_FUNCTION_INFO_V1(catalogless_table_size_internal);
 Datum
 catalogless_table_size_internal(PG_FUNCTION_ARGS)
@@ -319,7 +291,7 @@ catalogless_table_size_internal(PG_FUNCTION_ARGS)
 		PG_RETURN_INT64(0);
 	entry = TempResultLookupId(text_to_cstring(PG_GETARG_TEXT_PP(0)),
 							   PG_GETARG_INT32(1));
-	PG_RETURN_INT64(local_table_size(entry));
+	PG_RETURN_INT64(entry->end);
 }
 
 PG_FUNCTION_INFO_V1(catalogless_table_size);
@@ -341,11 +313,11 @@ catalogless_table_size(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_TABLE),
 						errmsg("catalogless temp table \"%s\" does not exist", name)));
 	TempResultCheckOwner(entry);
-	if (entry->writing)
+	if (entry->creating)
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_IN_USE),
 						errmsg("catalogless temp table \"%s\" is being written", entry->name)));
 	if (Gp_role == GP_ROLE_UTILITY)
-		PG_RETURN_INT64(local_table_size(entry));
+		PG_RETURN_INT64(entry->end);
 
 	/* Count every physical copy, including all replicas of a replicated table. */
 	sql = psprintf("SELECT catalogless.catalogless_table_size_internal(%s, %d, %d)",
@@ -366,67 +338,6 @@ call_utility(PlannedStmt *stmt, const char *text, bool readOnly,
 		standard_ProcessUtility(stmt, text, readOnly, context, params, env, dest, qc);
 }
 
-static int32
-append_id(CreateTableAsStmt *ctas)
-{
-	DefElem    *opt;
-	Const	   *id;
-
-	if (ctas->objtype != OBJECT_TABLE || list_length(ctas->into->options) != 1)
-		return 0;
-	opt = linitial_node(DefElem, ctas->into->options);
-	if (strcmp(opt->defname, CATALOGLESS_APPEND_OPTION) != 0 ||
-		!opt->arg || !IsA(opt->arg, Const))
-		return 0;
-	id = (Const *) opt->arg;
-	Assert(id->consttype == INT4OID && !id->constisnull);
-	return DatumGetInt32(id->constvalue);
-}
-
-static bool
-is_append_target(Node *node)
-{
-	return node && IsA(node, InsertStmt) &&
-		TempResultResolve(((InsertStmt *) node)->relation) != NULL;
-}
-
-/* SQL PREPARE rejects utility queries. Preserve the raw INSERT for reanalysis. */
-static void
-prepare_append(PrepareStmt *prepare, PlannedStmt *stmt, const char *text,
-			   QueryEnvironment *env)
-{
-	RawStmt    *raw = makeNode(RawStmt);
-	CachedPlanSource *source;
-	Query	   *query;
-	ParseState *pstate = make_parsestate(NULL);
-	int			nargs = list_length(prepare->argtypes);
-	Oid		   *types = nargs ? palloc_array(Oid, nargs) : NULL;
-	ListCell   *lc;
-	int			i = 0;
-
-	if (!prepare->name[0])
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PSTATEMENT_DEFINITION),
-						errmsg("invalid statement name: must not be empty")));
-	raw->stmt = copyObject(prepare->query);
-	raw->stmt_location = stmt->stmt_location;
-	raw->stmt_len = stmt->stmt_len;
-	source = CreateCachedPlan(raw, text, CMDTAG_INSERT);
-	pstate->p_sourcetext = text;
-	pstate->p_queryEnv = env;
-
-	foreach(lc, prepare->argtypes)
-		types[i++] = typenameTypeId(pstate, lfirst_node(TypeName, lc));
-	free_parsestate(pstate);
-	query = parse_analyze_varparams(raw, text, &types, &nargs, env);
-	for (i = 0; i < nargs; i++)
-		if (!OidIsValid(types[i]) || types[i] == UNKNOWNOID)
-			ereport(ERROR, (errcode(ERRCODE_INDETERMINATE_DATATYPE),
-							errmsg("could not determine data type of parameter $%d", i + 1)));
-	CompleteCachedPlan(source, QueryRewrite(query), NULL, T_InsertStmt,
-					   types, nargs, NULL, NULL, CURSOR_OPT_PARALLEL_OK, true);
-	StorePreparedStatement(prepare->name, source, true);
-}
-
 /* Never let catalog DDL fall through to a shadowed permanent relation. */
 static void
 check_target(RangeVar *rv)
@@ -434,7 +345,7 @@ check_target(RangeVar *rv)
 	if (rv && TempResultResolve(rv))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("\"%s\" is a catalogless temp table", rv->relname),
-						errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.")));
+						errdetail("Catalogless temp tables support SELECT and DROP TABLE.")));
 }
 
 /* A virtual table cannot be a member of an extension being installed. */
@@ -772,34 +683,16 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		return;
 	}
 
-	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, PrepareStmt) &&
-		is_append_target(((PrepareStmt *) node)->query))
-	{
-		prepare_append((PrepareStmt *) node, stmt, text, env);
-		return;
-	}
-
 	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, CreateTableAsStmt))
 	{
 		CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(node);
-		int32		vid = append_id(ctas);
-		bool		catalogless;
+		bool		catalogless = catalogless_option(ctas);
 
-		if (vid)
-		{
-			/* SPI reads CTAS row counts only for a SELECT completion. */
-			run_write(castNode(Query, ctas->query), ctas->into->rel, NULL, vid,
-					  true, context != PROCESS_UTILITY_TOPLEVEL && dest != NULL &&
-					  (dest->mydest == DestSPI || dest->mydest == DestNone), text, params, env, qc);
-			return;
-		}
-		catalogless = catalogless_option(ctas);
 		if (skip_ctas(ctas, catalogless))
 			return;
 		if (catalogless)
 		{
-			run_write(castNode(Query, ctas->query), ctas->into->rel, ctas->into, 0,
-					  false, false, text, params, env, qc);
+			run_ctas(ctas, text, params, env, qc);
 			return;
 		}
 		/* catalogless=false is an ordinary CTAS; strip only that option. */
@@ -863,16 +756,15 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		if (query->commandType == CMD_UTILITY && IsA(query->utilityStmt, CreateTableAsStmt))
 		{
 			CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(query->utilityStmt);
-			bool		append = append_id(ctas) != 0;
-			bool		catalogless = !append && catalogless_option(ctas);
+			bool		catalogless = catalogless_option(ctas);
 
-			if (!append && skip_ctas(ctas, catalogless))
+			if (skip_ctas(ctas, catalogless))
 			{
 				if (ctas->objtype == OBJECT_TABLE)
 					explain_skipped_ctas(explain, dest);
 				return;
 			}
-			if (append || catalogless)
+			if (catalogless)
 				source = castNode(Query, ctas->query);
 			else
 			{
@@ -884,19 +776,7 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 				readOnly = false;
 			}
 		}
-		else if (query->commandType == CMD_UTILITY && IsA(query->utilityStmt, ExecuteStmt))
-		{
-			ExecuteStmt *exec = (ExecuteStmt *) query->utilityStmt;
-			PreparedStatement *prepared = FetchPreparedStatement(exec->name, false);
-
-			/*
-			 * Let ExplainExecuteQuery bind parameters and revalidate the
-			 * CTAS.
-			 */
-			explain_write = prepared && prepared->plansource->raw_parse_tree &&
-				is_append_target(prepared->plansource->raw_parse_tree->stmt);
-		}
-		if (source || explain_write)
+		if (source)
 		{
 			ListCell   *lc;
 
@@ -909,9 +789,6 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 									errmsg("EXPLAIN ANALYZE is not supported for catalogless writes")));
 			}
 			explain_write = true;
-		}
-		if (source)
-		{
 			stmt = copyObject(stmt);
 			explain = (ExplainStmt *) stmt->utilityStmt;
 			source = copyObject(source);

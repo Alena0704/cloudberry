@@ -101,7 +101,7 @@ typedef struct TempResultUndo
 {
 	SubTransactionId subid;
 	int32		vid;
-	TempResultState saved;
+	bool		existed;
 } TempResultUndo;
 
 static List *tempResultUndo = NIL;
@@ -219,8 +219,7 @@ TempResultLookupId(const char *name, int32 vid)
 				 errmsg("catalogless temp table \"%s\" no longer exists", name),
 				 errdetail("The table was dropped or recreated after the statement was parsed.")));
 	TempResultCheckOwner(entry);
-	if (Gp_role != GP_ROLE_EXECUTE && entry->writing && entry->nbatches == 0 &&
-		!entry->committed.existed)
+	if (Gp_role != GP_ROLE_EXECUTE && entry->creating)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("catalogless temp table \"%s\" is still being created", name)));
@@ -294,25 +293,6 @@ TempResultAssignId(void)
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("out of catalogless temp table ids in this session")));
 	return ++tempResultIdCounter;
-}
-
-/* Check every append, including repeated execution of a prepared INSERT. */
-void
-TempResultPrepareAppend(TempResultEntry *entry)
-{
-	const char *name = entry->name;
-
-	if (entry->writing)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_IN_USE),
-				 errmsg("catalogless temp table \"%s\" is already being written", name)));
-	if (InSecurityRestrictedOperation())
-		ereport(ERROR,
-				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("cannot append to a catalogless temp table within security-restricted operation")));
-	if (entry->nbatches == PG_INT32_MAX)
-		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						errmsg("catalogless append sequence exhausted")));
 }
 
 void
@@ -415,18 +395,13 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	entry->tupdesc = tupdesc_copy;
 	entry->policy = policy_copy;
 	entry->oncommit = oncommit;
-	entry->committed = (TempResultState)
-	{
-		0
-	};
+	entry->committed = false;
 	registry_session = gp_session_id;
 	have_changes = true;
 	entry->rowcount = 0;
-	entry->nbatches = 0;
 	entry->end = 0;
 	entry->writer = NULL;
-	entry->broken = false;
-	entry->writing = false;
+	entry->creating = policy != NULL;
 	entry->active_readers = 0;
 	entry->dropped = false;
 	TempResultRemember(entry, false);
@@ -492,7 +467,7 @@ TempResultReleaseQueryRef(void *arg)
 static void
 check_not_in_use(const TempResultEntry *entry)
 {
-	if (entry->writing)
+	if (entry->creating)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
 				 errmsg("catalogless temp table \"%s\" is being written", entry->name)));
@@ -587,7 +562,7 @@ hide_entry(TempResultEntry *entry)
 	Assert(entry->binding->visible == entry);
 	set_visible(entry->binding, NULL);
 	entry->dropped = true;
-	if (GetCurrentTransactionNestLevel() == 1 && !entry->committed.existed)
+	if (GetCurrentTransactionNestLevel() == 1 && !entry->committed)
 		forget_entry(entry);
 }
 
@@ -635,36 +610,20 @@ TempResultRemove(const char *name, int32 vid)
 		ResetPlanCache();
 }
 
-static TempResultState
-save_position(const TempResultEntry *entry, bool existed)
-{
-	TempResultState saved = {existed, entry->nbatches, entry->rowcount, entry->end};
-
-	return saved;
-}
-
-/* Return true if cached statements need to resolve the name again. */
+/* Only creation and removal change visibility. Files are immutable. */
 static bool
-restore_position(TempResultEntry *entry, const TempResultState *saved)
+restore_binding(TempResultEntry *entry, bool existed)
 {
-	bool		hidden = entry->dropped;
-
-	if (!saved->existed)
+	if (!existed)
 	{
 		forget_entry(entry);
 		return true;
 	}
-	if (entry->writing || entry->nbatches != saved->nbatches)
-		TempResultTruncate(entry, saved->end);
-	if (hidden)
-	{
-		set_visible(entry->binding, entry);
-		entry->dropped = false;
-	}
-	entry->nbatches = saved->nbatches;
-	entry->rowcount = saved->rowcount;
-	entry->writing = false;
-	return hidden;
+	if (!entry->dropped)
+		return false;
+	set_visible(entry->binding, entry);
+	entry->dropped = false;
+	return true;
 }
 
 /*
@@ -687,7 +646,7 @@ finish_changes(bool commit)
 	{
 		if (!commit)
 		{
-			names_changed |= restore_position(entry, &entry->committed);
+			names_changed |= restore_binding(entry, entry->committed);
 			continue;
 		}
 		if (entry->dropped || entry->oncommit == ONCOMMIT_DROP)
@@ -698,12 +657,10 @@ finish_changes(bool commit)
 		}
 		if (entry->oncommit == ONCOMMIT_DELETE_ROWS)
 		{
-			/* A scan of zero batches opens no file. Recreate it lazily. */
 			TempResultCloseWriter(entry);
 			entry->rowcount = 0;
-			entry->nbatches = 0;
 		}
-		entry->committed = save_position(entry, true);
+		entry->committed = true;
 	}
 	have_changes = false;
 	if (names_changed && Gp_role != GP_ROLE_EXECUTE)
@@ -757,7 +714,7 @@ TempResultXactCallback(XactEvent event, void *arg)
 	}
 }
 
-/* Save the first image at this level; a failed write also needs its tail removed. */
+/* Remember whether the identity existed at the start of this savepoint. */
 static void
 TempResultRemember(TempResultEntry *entry, bool existed)
 {
@@ -780,26 +737,18 @@ TempResultRemember(TempResultEntry *entry, bool existed)
 	undo->subid = subid;
 	undo->vid = entry->vid;
 	Assert(!entry->dropped);
-	undo->saved = save_position(entry, existed);
+	undo->existed = existed;
 	tempResultUndo = lappend(tempResultUndo, undo);
 	MemoryContextSwitchTo(oldcxt);
 }
 
 void
-TempResultBeginWrite(TempResultEntry *entry)
+TempResultPublish(TempResultEntry *entry, int64 rowcount)
 {
-	TempResultRemember(entry, true);
-	have_changes = true;
-	entry->writing = true;
-}
-
-void
-TempResultPublish(TempResultEntry *entry)
-{
-	Assert(entry->writing);
+	Assert(entry->creating);
 	Assert(Gp_role == GP_ROLE_DISPATCH || entry->writer != NULL);
-	entry->nbatches++;
-	entry->writing = false;
+	entry->rowcount = rowcount;
+	entry->creating = false;
 }
 
 /* Writer QEs receive the same distributed subtransaction boundaries as QD. */
@@ -838,7 +787,7 @@ TempResultSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 			if (parentSubid == TopSubTransactionId)
 			{
 				entry = TempResultFindId(undo->vid);
-				if (entry && entry->dropped && !entry->committed.existed)
+				if (entry && entry->dropped && !entry->committed)
 					forget_entry(entry);
 			}
 			else if (!parent_saved)
@@ -848,7 +797,7 @@ TempResultSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 			}
 		}
 		else if ((entry = TempResultFindId(undo->vid)) != NULL)
-			names_changed |= restore_position(entry, &undo->saved);
+			names_changed |= restore_binding(entry, undo->existed);
 		tempResultUndo = foreach_delete_current(tempResultUndo, lc);
 		pfree(undo);
 	}

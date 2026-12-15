@@ -47,7 +47,7 @@ WITH locked AS (
 ROLLBACK TO locks;
 INSERT INTO public.cr_stage SELECT * FROM pg_temp.cr_stage FOR SHARE;
 ROLLBACK TO locks;
-INSERT INTO cr_stage SELECT * FROM cr_stage FOR NO KEY UPDATE;
+INSERT INTO public.cr_stage SELECT * FROM cr_stage FOR NO KEY UPDATE;
 ROLLBACK TO locks;
 SELECT * FROM (SELECT * FROM cr_stage FOR KEY SHARE) sub;
 ROLLBACK TO locks;
@@ -63,8 +63,11 @@ SELECT i FROM generate_series(1, 1) g(i) FOR SHARE;
 SELECT s.x FROM public.cr_stage h JOIN cr_stage s ON h.i = s.i FOR UPDATE OF h;
 
 -- The CTE hides the source name, but cannot be the modification target.
+SAVEPOINT shadow;
 WITH cr_stage AS (SELECT 2 AS i, 8 AS x)
 INSERT INTO cr_stage SELECT * FROM cr_stage;
+ROLLBACK TO shadow;
+RELEASE shadow;
 SELECT * FROM cr_stage ORDER BY i;
 WITH cr_stage AS (SELECT 3 AS i)
 SELECT r.a, r.b, c.i FROM pg_temp.cr_stage r(a, b)
@@ -83,16 +86,16 @@ ROLLBACK TO guard;
 SELECT * FROM public.cr_stage ORDER BY i;
 
 -- Reanalysis must start from the original argument list and aliases.
-PREPARE cr_append(int) AS WITH src AS (SELECT $1 AS k)
-  INSERT INTO cr_stage SELECT v.a + src.k, v.b FROM cr_stage v(a,b), src;
-EXECUTE cr_append(10);
+PREPARE cr_select(int) AS WITH src AS (SELECT $1 AS k)
+  SELECT v.a + src.k, v.b FROM cr_stage v(a,b), src;
+EXECUTE cr_select(10);
 SELECT * FROM cr_stage ORDER BY i;
 DROP TABLE pg_temp.cr_stage;
 CREATE TEMP TABLE cr_stage WITH (catalogless) AS
   SELECT 5 AS i, 19 AS x DISTRIBUTED BY (i);
-EXECUTE cr_append(20);
+EXECUTE cr_select(20);
 SELECT * FROM cr_stage ORDER BY i;
-DEALLOCATE cr_append;
+DEALLOCATE cr_select;
 
 -- Explicit marker calls bypass the RangeVar hook. Reject even folded
 -- arguments while storing a query and when replacing an existing policy.

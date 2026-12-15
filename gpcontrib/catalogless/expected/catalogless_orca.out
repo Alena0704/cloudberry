@@ -47,7 +47,7 @@ BEGIN
     'SELECT * FROM co_stage',
     'SELECT sum(k) FROM co_copy',
     'SELECT a.k FROM co_copy a JOIN co_src b USING (i) WHERE b.i = 17',
-    'INSERT INTO co_stage SELECT i + 120, k FROM co_stage'
+    'CREATE TEMP TABLE co_more WITH (catalogless) AS SELECT * FROM co_stage DISTRIBUTED BY (i)'
   ] LOOP
     plan := '';
     FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
@@ -72,11 +72,13 @@ SELECT count(*), sum(a.k) FROM co_copy a JOIN co_stage b USING (i);
 PREPARE co_read AS SELECT count(*), sum(i), sum(k) FROM co_stage;
 EXECUTE co_read;
 120|7260|8460
-SAVEPOINT before_append;
-INSERT INTO co_stage SELECT i + 120, k FROM co_stage;
+SAVEPOINT before_change;
+DROP TABLE co_stage;
+CREATE TEMP TABLE co_stage WITH (catalogless) AS
+  SELECT i + 120 AS i, k FROM co_copy DISTRIBUTED BY (i);
 EXECUTE co_read;
-240|28920|16920
-ROLLBACK TO before_append;
+120|21660|8460
+ROLLBACK TO before_change;
 EXECUTE co_read;
 120|7260|8460
 DEALLOCATE co_read;

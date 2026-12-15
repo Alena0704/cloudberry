@@ -94,44 +94,15 @@ BEGIN
   IF seen <> 5 THEN RAISE EXCEPTION 'wrong row count %', seen; END IF;
 END $$;
 DROP TABLE ce_sizes;
-PREPARE ce_append(int) AS INSERT INTO ce VALUES ($1, 'prepared');
 DO $$
-DECLARE
-  command text;
-  line text;
-  plan text;
 BEGIN
-  FOREACH command IN ARRAY ARRAY[
-    'EXPLAIN INSERT INTO ce VALUES (4, ''plain'')',
-    'EXPLAIN EXECUTE ce_append(4)',
-    'EXPLAIN (BUFFERS, FORMAT JSON) EXECUTE ce_append(4)'
-  ] LOOP
-    plan := '';
-    FOR line IN EXECUTE command LOOP
-      plan := plan || line;
-    END LOOP;
-    IF plan LIKE '%Utility statements have no plan%' OR plan NOT LIKE '%Plan%' AND plan NOT LIKE '%Result%' THEN
-      RAISE EXCEPTION 'missing source plan for %: %', command, plan;
-    END IF;
-  END LOOP;
-  FOREACH command IN ARRAY ARRAY[
-    'EXPLAIN ANALYZE INSERT INTO ce VALUES (4, ''plain'')',
-    'EXPLAIN ANALYZE EXECUTE ce_append(4)',
-    'EXPLAIN ANALYZE CREATE TEMP TABLE ce_explain WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY'
-  ] LOOP
-    BEGIN
-      EXECUTE command;
-      RAISE EXCEPTION 'EXPLAIN ANALYZE unexpectedly accepted: %', command;
-    EXCEPTION WHEN feature_not_supported THEN NULL;
-    END;
-  END LOOP;
-  IF (SELECT count(*) FROM ce) <> 3 THEN
-    RAISE EXCEPTION 'EXPLAIN changed the result';
-  END IF;
+  BEGIN
+    EXPLAIN ANALYZE CREATE TEMP TABLE ce_explain WITH (catalogless)
+      AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
+    RAISE EXCEPTION 'EXPLAIN ANALYZE unexpectedly accepted';
+  EXCEPTION WHEN feature_not_supported THEN NULL;
+  END;
 END $$;
-EXECUTE ce_append(4);
-DEALLOCATE ce_append;
-SELECT count(*) = 4 AS prepared_write_ok FROM ce;
 DO $$
 BEGIN
   BEGIN
@@ -256,7 +227,7 @@ BEGIN
       EXECUTE cmd;
       RAISE EXCEPTION 'accepted %', cmd;
     EXCEPTION WHEN feature_not_supported THEN
-      IF cmd LIKE 'UPDATE %' OR cmd LIKE 'DELETE %' THEN
+      IF cmd LIKE 'UPDATE %' OR cmd LIKE 'DELETE %' OR cmd LIKE '%INSERT INTO cl_guard %' THEN
         IF SQLERRM <> 'cannot modify relation "cl_guard" provided by an extension' THEN RAISE; END IF;
       ELSIF SQLERRM NOT LIKE '%catalogless%' THEN RAISE; END IF;
     END;

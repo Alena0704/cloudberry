@@ -237,8 +237,7 @@ void
 CataloglessRegisterParser(void)
 {
 	static ParseRelationHooks hooks = {
-		.resolveFrom = resolve_from,
-		.transformInsert = CataloglessTransformInsert
+		.resolveFrom = resolve_from
 	};
 
 	register_parse_relation_hooks(&hooks);

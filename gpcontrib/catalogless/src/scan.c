@@ -34,7 +34,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 
-/* Reader payload: name, virtual id, batch count. Writer adds descriptor/policy. */
+/* Both scans identify the result by name and virtual id. */
 typedef struct CataloglessState
 {
 	CustomScanState css;
@@ -43,7 +43,6 @@ typedef struct CataloglessState
 	TupleDesc	row_desc;
 	char	   *row;
 	Size		row_capacity;
-	int			batch;
 	bool		finished;
 } CataloglessState;
 
@@ -204,41 +203,38 @@ read_next(ScanState *ss)
 	CataloglessState *state = (CataloglessState *) ss;
 	CustomScan *plan = (CustomScan *) ss->ps.plan;
 	int			vid = intVal(lsecond(plan->custom_private));
-	int			nbatches = intVal(lthird(plan->custom_private));
+	uint32		len;
 	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
 
 	Assert(ScanDirectionIsForward(ss->ps.state->es_direction));
 	ExecClearTuple(slot);
-	while (state->batch < nbatches)
+	if (state->finished || !boolVal(lthird(plan->custom_private)))
+		return slot;
+	if (!state->store)
 	{
-		uint32		len;
+		uint32		version;
 
-		if (!state->store)
-		{
-			uint32		version;
-
-			state->store = TempResultOpenReader(vid);
-			TempResultRead(state->store, &version, sizeof(version));
-			if (version != CATALOGLESS_FORMAT_VERSION)
-				elog(ERROR, "invalid catalogless workfile version");
-		}
-		TempResultRead(state->store, &len, sizeof(len));
-		if (len)
-		{
-			MinimalTuple tuple;
-
-			if (len < SizeofMinimalTupleHeader || !AllocSizeIsValid(len))
-				elog(ERROR, "invalid catalogless tuple length %u", len);
-			if (state->row_desc)
-				return read_whole_row(state, slot, len);
-			tuple = (MinimalTuple) row_buffer(state, len);
-			tuple->t_len = len;
-			TempResultRead(state->store, (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET,
-						   len - MINIMAL_TUPLE_DATA_OFFSET);
-			return ExecStoreMinimalTuple(tuple, slot, false);
-		}
-		state->batch++;
+		state->store = TempResultOpenReader(vid);
+		TempResultRead(state->store, &version, sizeof(version));
+		if (version != CATALOGLESS_FORMAT_VERSION)
+			elog(ERROR, "invalid catalogless workfile version");
 	}
+	TempResultRead(state->store, &len, sizeof(len));
+	if (len)
+	{
+		MinimalTuple tuple;
+
+		if (len < SizeofMinimalTupleHeader || !AllocSizeIsValid(len))
+			elog(ERROR, "invalid catalogless tuple length %u", len);
+		if (state->row_desc)
+			return read_whole_row(state, slot, len);
+		tuple = (MinimalTuple) row_buffer(state, len);
+		tuple->t_len = len;
+		TempResultRead(state->store, (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET,
+					   len - MINIMAL_TUPLE_DATA_OFFSET);
+		return ExecStoreMinimalTuple(tuple, slot, false);
+	}
+	state->finished = true;
 	return slot;
 }
 
@@ -266,7 +262,7 @@ read_rescan(CustomScanState *css)
 	CataloglessState *state = (CataloglessState *) css;
 
 	read_cleanup(state);
-	state->batch = 0;
+	state->finished = false;
 	ExecScanReScan(&css->ss);
 }
 
@@ -279,7 +275,8 @@ CataloglessMakeReader(TempResultEntry *entry, Index rti, Var *whole_row)
 	scan->methods = &read_methods;
 	scan->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 	scan->custom_private = list_make4(makeString(pstrdup(entry->name)),
-									  makeInteger(entry->vid), makeInteger(entry->nbatches), makeInteger(whole_row != NULL));
+									  makeInteger(entry->vid), makeBoolean(entry->rowcount > 0),
+									  makeInteger(whole_row != NULL));
 	/* scanrelid zero prevents ExecCustomScan from opening a catalog relation. */
 	for (i = 0; i < entry->tupdesc->natts; i++)
 	{
@@ -415,17 +412,17 @@ CataloglessSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTb
 }
 
 CustomScan *
-CataloglessMakeWriter(Plan *child, TempResultEntry *entry, bool append)
+CataloglessMakeWriter(Plan *child, TempResultEntry *entry)
 {
 	CustomScan *scan = makeNode(CustomScan);
 
 	scan->methods = &write_methods;
 	scan->custom_plans = list_make1(child);
 	scan->custom_private = list_make5(makeString(pstrdup(entry->name)),
-									  makeInteger(entry->vid), makeInteger(entry->nbatches),
-									  makeInteger(append), CataloglessPackDesc(entry->tupdesc));
-	scan->custom_private = lappend(scan->custom_private, CataloglessPackPolicy(entry->policy));
-	scan->custom_private = lappend(scan->custom_private, makeInteger(entry->oncommit));
+									  makeInteger(entry->vid),
+									  CataloglessPackDesc(entry->tupdesc),
+									  CataloglessPackPolicy(entry->policy),
+									  makeInteger(entry->oncommit));
 	scan->scan.plan.flow = copyObject(child->flow);
 	return scan;
 }
@@ -530,15 +527,12 @@ write_exec(CustomScanState *css)
 			elog(ERROR, "catalogless writer target identity changed");
 		TempResultCheckOwner(state->entry);
 	}
-	else if (intVal(lfourth(data)))
-		state->entry = TempResultLookupId(strVal(linitial(data)), intVal(lsecond(data)));
 	else
 		state->entry = TempResultRegister(strVal(linitial(data)), intVal(lsecond(data)),
-										  CataloglessUnpackDesc(list_nth(data, 4)),
-										  CataloglessUnpackPolicy(list_nth(data, 5)),
-										  (OnCommitAction) intVal(list_nth(data, 6)));
-	TempResultBeginWrite(state->entry);
-	state->store = TempResultCreateWriter(state->entry, intVal(lthird(data)));
+										  CataloglessUnpackDesc(lthird(data)),
+										  CataloglessUnpackPolicy(lfourth(data)),
+										  (OnCommitAction) intVal(list_nth(data, 4)));
+	state->store = TempResultCreateWriter(state->entry);
 	if (child == NULL || child->ExecProcNode == NULL)
 		elog(ERROR, "catalogless writer has no initialized input plan");
 	for (;;)
@@ -552,8 +546,7 @@ write_exec(CustomScanState *css)
 	}
 	TempResultFinishWriter(state->entry, state->store);
 	state->store = NULL;
-	TempResultPublish(state->entry);
-	state->entry->rowcount += count;
+	TempResultPublish(state->entry, count);
 	css->ss.ps.state->es_processed += count;
 	state->finished = true;
 	return NULL;

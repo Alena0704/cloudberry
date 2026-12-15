@@ -21,12 +21,8 @@
  *	  session-level registry for "catalogless" temporary tables
  *	  created via CREATE TEMP TABLE ... WITH (catalogless) AS SELECT.
  *
- *	  Each writer appends to one workfile. The coordinator publishes a
- *	  sequence number, while each segment tracks its own byte offset.
- *	  Reader gangs stop at the corresponding local end marker.
- *
- *	  A committed position survives transaction boundaries. Savepoints
- *	  use the same representation to restore an earlier prefix.
+ *	  Each segment writes a complete result once. Savepoints restore
+ *	  name bindings without modifying any previously published files.
  *
  * gpcontrib/catalogless/include/catalogless.h
  *
@@ -53,15 +49,6 @@ typedef struct TempResultWriter TempResultWriter;
 #define TEMPRESULT_MAX_ENTRIES 1024
 #define CATALOGLESS_FORMAT_VERSION 1
 
-/* The bytes of a published prefix are immutable. Undo only needs its end. */
-typedef struct TempResultState
-{
-	bool		existed;
-	int			nbatches;
-	int64		rowcount;
-	off_t		end;
-} TempResultState;
-
 /*
  * One entry per catalogless temp table, keyed by virtual id.
  * Dropped entries are hidden from name lookup until restored or released.
@@ -76,17 +63,14 @@ typedef struct TempResultEntry
 	TupleDesc	tupdesc;		/* result row descriptor */
 	GpPolicy   *policy;			/* distribution policy */
 	OnCommitAction oncommit;
-	TempResultState committed;
+	bool		committed;		/* existed at transaction start */
 	int64		rowcount;		/* QD: global row count; QE: local count */
 
-	int			nbatches;		/* published prefix, starting at batch zero */
 	bool		dropped;		/* hidden until commit, restorable on abort */
 	off_t		end;			/* local byte offset after the last marker */
 	TempResultWriter *writer;	/* present only on a writer QE or utility
 								 * backend */
-	bool		broken;
-	bool		writing;		/* reject recursive writes/drop while a
-								 * receiver runs */
+	bool		creating;		/* initial CTAS has not finished */
 	uint32		active_readers; /* QD/utility: executor references, including
 								 * cursors */
 } TempResultEntry;
@@ -115,14 +99,12 @@ extern void TempResultReleaseName(SegmentName *slot);
 extern bool TempResultHasSegmentName(const char *name);
 extern void TempResultCheckSegmentPlans(void);
 
-/* Backing files: CataloglessWrite produces batches; CataloglessRead consumes them. */
-extern void TempResultBeginWrite(TempResultEntry *entry);
-extern void TempResultPublish(TempResultEntry *entry);
+/* Backing files are immutable after publication. */
+extern void TempResultPublish(TempResultEntry *entry, int64 rowcount);
 extern void TempResultStorageInit(void);
-extern TempResultStream *TempResultCreateWriter(TempResultEntry *entry, int batch);
+extern TempResultStream *TempResultCreateWriter(TempResultEntry *entry);
 extern void TempResultWriteTuple(TempResultStream *stream, uint32 len, const void *body);
 extern void TempResultFinishWriter(TempResultEntry *entry, TempResultStream *stream);
-extern void TempResultTruncate(TempResultEntry *entry, off_t end);
 extern void TempResultCloseWriter(TempResultEntry *entry);
 extern TempResultStream *TempResultOpenReader(int32 vid);
 extern void TempResultRead(TempResultStream *stream, void *data, size_t size);
@@ -130,27 +112,24 @@ extern void TempResultCloseReader(TempResultStream *stream);
 extern void TempResultCloseReaders(void);
 
 /* The extension owns every catalogless plan and utility payload. */
-#define CATALOGLESS_APPEND_OPTION "catalogless_append"
 #define CATALOGLESS_READ_NODE "CataloglessRead"
 #define CATALOGLESS_WRITE_NODE "CataloglessWrite"
 
 extern void TempResultCheckCanCreate(void);
 extern int32 TempResultAssignId(void);
-extern void TempResultPrepareAppend(TempResultEntry *entry);
 extern void TempResultCheckCanDrop(const TempResultEntry *entry);
 extern void TempResultAcquireRef(const char *name, int32 vid, MemoryContext context);
 extern void CataloglessRegisterScanMethods(void);
 extern bool CataloglessIsRTE(RangeTblEntry *rte, int32 *vid, char **name);
 extern TempResultEntry *CataloglessRTEEntry(RangeTblEntry *rte);
 extern void CataloglessRegisterParser(void);
-extern Query *CataloglessTransformInsert(ParseState *, const InsertStmt *);
 extern PlannedStmt *CataloglessPlanner(Query *, const char *, int, ParamListInfo, OptimizerOptions *);
 extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeTblEntry *);
 extern void CataloglessExecutorStart(QueryDesc *, int);
 extern void CataloglessProcessUtility(PlannedStmt *, const char *, bool, ProcessUtilityContext,
 									  ParamListInfo, QueryEnvironment *, DestReceiver *, QueryCompletion *);
 extern CustomScan *CataloglessMakeReader(TempResultEntry *, Index, Var *);
-extern CustomScan *CataloglessMakeWriter(Plan *, TempResultEntry *, bool);
+extern CustomScan *CataloglessMakeWriter(Plan *, TempResultEntry *);
 extern List *CataloglessPackDesc(TupleDesc desc);
 extern TupleDesc CataloglessUnpackDesc(List *data);
 extern List *CataloglessPackPolicy(GpPolicy *policy);

@@ -24,12 +24,16 @@ WHERE role = 'p' AND content >= 0 \gset
 CREATE TEMP TABLE cs_size WITH (catalogless)
 AS SELECT 1 AS i WHERE false DISTRIBUTED REPLICATED;
 SELECT catalogless.table_size('CS_SIZE') = 8 * :nseg;
-INSERT INTO cs_size VALUES (1);
+DROP TABLE cs_size;
+CREATE TEMP TABLE cs_size WITH (catalogless)
+AS SELECT i FROM generate_series(1,1) i DISTRIBUTED REPLICATED;
 SELECT catalogless.table_size('pg_temp.cs_size') AS before_size \gset
 SELECT :before_size > 8 * :nseg;
 BEGIN;
 SAVEPOINT s;
-INSERT INTO cs_size VALUES (2);
+DROP TABLE cs_size;
+CREATE TEMP TABLE cs_size WITH (catalogless)
+AS SELECT i FROM generate_series(1,2) i DISTRIBUTED REPLICATED;
 SELECT catalogless.table_size('cs_size') > :before_size;
 ROLLBACK TO s;
 SELECT catalogless.table_size('cs_size') = :before_size;

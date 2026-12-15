@@ -18,8 +18,8 @@
 /*
  * One interXact workfile per writer. A reader gang can be different from
  * the writer gang, so share only the pathname, never a VFD or an offset.
- * Each scan stops at the command count fixed on the QD. Writers flush the
- * command marker before publication and only ever append to that prefix.
+ * Each writer flushes the entire stream and its end marker before the
+ * result becomes visible. Readers never see a partially written stream.
  */
 #include "postgres.h"
 
@@ -296,11 +296,11 @@ add_component(TempResultEntry *entry)
 
 /* Never revisit an already closed VFD, including during error recovery. */
 static void
-remove_components(TempResultEntry *entry, int keep)
+remove_components(TempResultEntry *entry)
 {
 	TempResultWriter *writer = entry->writer;
 
-	while (writer->nfiles > keep)
+	while (writer->nfiles > 0)
 	{
 		int			part = writer->nfiles - 1;
 
@@ -323,47 +323,28 @@ TempResultCloseWriter(TempResultEntry *entry)
 {
 	if (entry->writer)
 	{
-		remove_components(entry, 0);
+		remove_components(entry);
 		if (entry->writer->files)
 			pfree(entry->writer->files);
 		pfree(entry->writer);
 		entry->writer = NULL;
 	}
 	entry->end = 0;
-	entry->broken = false;
 }
 
-/* The buffer belongs to this command. Never flush a failed append at abort. */
+/* The command owns the buffer. Abort discards the entire new file. */
 TempResultStream *
-TempResultCreateWriter(TempResultEntry *entry, int batch)
+TempResultCreateWriter(TempResultEntry *entry)
 {
 	TempResultStream *stream;
+	uint32		version = CATALOGLESS_FORMAT_VERSION;
 
-	if (entry->broken)
-		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						errmsg("cannot append to catalogless temp table \"%s\" after a storage error",
-							   entry->name),
-						errhint("Drop and recreate the table before appending more rows.")));
-	if (batch != entry->nbatches)
-		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						errmsg("catalogless temp table batch sequence mismatch"),
-						errdetail("Table \"%s\" expected batch %d, received %d.",
-								  entry->name, entry->nbatches, batch)));
-
-	if (!entry->writer)
-	{
-		entry->writer = MemoryContextAllocZero(TopMemoryContext, sizeof(TempResultWriter));
-		entry->writer->session = store_session();
-	}
+	Assert(!entry->writer && entry->end == 0);
+	entry->writer = MemoryContextAllocZero(TopMemoryContext, sizeof(TempResultWriter));
+	entry->writer->session = store_session();
 	stream = palloc0(sizeof(*stream));
 	stream->target = entry;
-	stream->offset = entry->end;
-	if (!entry->end)
-	{
-		uint32		version = CATALOGLESS_FORMAT_VERSION;
-
-		write_bytes(stream, &version, sizeof(version));
-	}
+	write_bytes(stream, &version, sizeof(version));
 	return stream;
 }
 
@@ -432,33 +413,6 @@ TempResultFinishWriter(TempResultEntry *entry, TempResultStream *stream)
 	flush_stream(stream);
 	entry->end = stream->offset;
 	pfree(stream);
-}
-
-void
-TempResultTruncate(TempResultEntry *entry, off_t end)
-{
-	int			last;
-
-	if (!entry->writer || entry->broken)
-		return;
-	if (!end)
-	{
-		TempResultCloseWriter(entry);
-		return;
-	}
-	last = (end - 1) / COMPONENT_SIZE;
-	Assert(last < entry->writer->nfiles);
-	remove_components(entry, last + 1);
-	if (FileTruncate(entry->writer->files[last], end - last * COMPONENT_SIZE,
-					 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
-	{
-		entry->broken = true;
-		ereport(WARNING, (errcode_for_file_access(),
-						  errmsg("could not restore catalogless workfile for table \"%s\": %m",
-								 entry->name)));
-		return;
-	}
-	entry->end = end;
 }
 
 TempResultStream *

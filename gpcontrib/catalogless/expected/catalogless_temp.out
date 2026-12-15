@@ -177,11 +177,10 @@ SELECT * FROM cl_result;
 ERROR:  relation "cl_result" does not exist
 LINE 1: SELECT * FROM cl_result;
                       ^
--- Protect every batch while a cursor holds a result, including before FETCH.
+-- Protect the files while a cursor holds a result, including before FETCH.
 BEGIN;
 CREATE TEMP TABLE cl_pinned WITH (catalogless) AS
-SELECT g AS id FROM generate_series(1,3) g DISTRIBUTED BY (id);
-INSERT INTO cl_pinned VALUES (4), (5), (6);
+SELECT g AS id FROM generate_series(1,6) g DISTRIBUTED BY (id);
 DECLARE cl_pin_a CURSOR FOR SELECT sum(id) FROM cl_pinned;
 DECLARE cl_pin_b CURSOR FOR SELECT id FROM cl_pinned ORDER BY id;
 -- The savepoint lets the test recover from active-reader protection.
@@ -225,7 +224,7 @@ CREATE TEMP TABLE cl_failed_scan WITH (catalogless) AS SELECT 1 AS id DISTRIBUTE
 SAVEPOINT scan_error;
 DECLARE cl_error_cursor CURSOR FOR SELECT 1 / (id - id) FROM cl_failed_scan;
 FETCH ALL FROM cl_error_cursor;
-ERROR:  division by zero  (seg1 slice1 127.0.0.1:29062 pid=81034)
+ERROR:  division by zero  (seg1 slice1 127.0.0.1:32996 pid=66804)
 ROLLBACK TO scan_error;
 RELEASE scan_error;
 DROP TABLE cl_failed_scan;
@@ -241,14 +240,13 @@ SELECT gp_debug_set_create_table_default_numsegments(1);
 (1 row)
 
 CREATE TEMP TABLE cl_partial WITH (catalogless) AS
-SELECT g AS id FROM generate_series(1,10) g DISTRIBUTED BY (id);
+SELECT g AS id FROM generate_series(1,11) g DISTRIBUTED BY (id);
 SELECT gp_debug_reset_create_table_default_numsegments();
  gp_debug_reset_create_table_default_numsegments 
 -------------------------------------------------
  
 (1 row)
 
-INSERT INTO cl_partial VALUES (11);
 SELECT count(*) = 11 AS partial_policy_ok FROM cl_partial;
  partial_policy_ok 
 -------------------
@@ -299,6 +297,9 @@ RELEASE validation;
 CREATE TEMP TABLE cl_readonly WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
 SAVEPOINT dml;
 INSERT INTO cl_readonly VALUES (2);
+ERROR:  cannot modify relation "cl_readonly" provided by an extension
+LINE 1: INSERT INTO cl_readonly VALUES (2);
+                    ^
 ROLLBACK TO dml;
 UPDATE cl_readonly SET id=2;
 ERROR:  cannot modify relation "cl_readonly" provided by an extension
@@ -312,11 +313,11 @@ LINE 1: DELETE FROM cl_readonly;
 ROLLBACK TO dml;
 TRUNCATE cl_readonly;
 ERROR:  "cl_readonly" is a catalogless temp table
-DETAIL:  Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.
+DETAIL:  Catalogless temp tables support SELECT and DROP TABLE.
 ROLLBACK TO dml;
 CREATE INDEX ON cl_readonly(id);
 ERROR:  "cl_readonly" is a catalogless temp table
-DETAIL:  Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.
+DETAIL:  Catalogless temp tables support SELECT and DROP TABLE.
 ROLLBACK TO dml;
 CREATE TEMP VIEW cl_view AS SELECT * FROM cl_readonly;
 ERROR:  catalog objects cannot reference catalogless temp tables
