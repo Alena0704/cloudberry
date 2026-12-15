@@ -13,7 +13,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- Scope, source and target handling in parse_relation_hooks.
+-- Source and target handling with registered relation hooks.
 SET catalogless.enable = on;
 BEGIN;
 CREATE TABLE public.cr_stage(i int, x int) DISTRIBUTED BY (i);
@@ -26,8 +26,14 @@ CREATE TEMP TABLE cr_stage WITH (catalogless) AS
 SAVEPOINT names;
 SELECT x FROM gp_dist_random('cr_stage');
 ROLLBACK TO names;
+-- Name-only lookup must precede stored-definition and access checks.
+CREATE VIEW cr_hidden AS SELECT x
+  FROM gp_dist_random('cr_stage');
+ROLLBACK TO names;
 SELECT x FROM gp_dist_random('public.cr_stage');
 SELECT 'cr_stage'::regclass = 'public.cr_stage'::regclass AS same_oid;
+SELECT pg_relation_size('cr_stage') = pg_relation_size('public.cr_stage') AS same_size,
+       has_table_privilege('cr_stage','SELECT') = has_table_privilege('public.cr_stage','SELECT') AS same_priv;
 SET LOCAL search_path = public, pg_temp;
 SELECT x FROM gp_dist_random('cr_stage');
 ROLLBACK TO names;
