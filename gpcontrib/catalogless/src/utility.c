@@ -25,7 +25,9 @@
 #include "cdb/cdbllize.h"
 #include "cdb/cdbvars.h"
 #include "cdb/memquota.h"
+#include "commands/createas.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
 #include "commands/prepare.h"
 #include "parser/parse_type.h"
 #include "utils/lsyscache.h"
@@ -151,7 +153,7 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 		TempResultPrepareAppend(entry);
 	}
 	else
-		vid = TempResultPrepareCreate(relation);
+		vid = TempResultPrepareCreate();
 	query = copyObject(query);
 	rewritten = QueryRewrite(query);
 	if (list_length(rewritten) != 1)
@@ -337,15 +339,43 @@ check_target(RangeVar *rv)
 						errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.")));
 }
 
-static void
-check_create(RangeVar *rv)
+/* A virtual table cannot be a member of an extension being installed. */
+static bool
+skip_existing_result(const char *name, bool if_not_exists)
 {
-	/* Resolve explicit schemas and the default creation path as core does. */
-	if (TempResultLookup(rv->relname) &&
-		isTempNamespace(RangeVarGetCreationNamespace(rv)))
+	if (!if_not_exists)
 		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
-						errmsg("relation \"%s\" already exists", rv->relname),
-						errdetail("\"%s\" is a catalogless temp table.", rv->relname)));
+						errmsg("relation \"%s\" already exists", name),
+						errdetail("\"%s\" is a catalogless temp table.", name)));
+	if (creating_extension)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("catalogless temp table \"%s\" is not a member of extension \"%s\"",
+							   name, get_extension_name(CurrentExtensionObject))));
+	ereport(NOTICE, (errcode(ERRCODE_DUPLICATE_TABLE),
+					 errmsg("relation \"%s\" already exists, skipping", name)));
+	return true;
+}
+
+/* CREATE checks the destination namespace, regardless of FROM visibility. */
+static bool
+skip_create(RangeVar *rv, bool if_not_exists)
+{
+	if (!TempResultLookup(rv->relname) ||
+		!isTempNamespace(RangeVarGetCreationNamespace(rv)))
+		return false;
+	return skip_existing_result(rv->relname, if_not_exists);
+}
+
+/*
+ * Check both execution and EXPLAIN before planning the source.  For ordinary
+ * CTAS, core handles catalog entries.  For a catalogless target we bypass
+ * core execution, so use its helper to initialize pg_temp and check pg_class.
+ */
+static bool
+skip_ctas(CreateTableAsStmt *ctas, bool catalogless)
+{
+	return skip_create(ctas->into->rel, ctas->if_not_exists) ||
+		(catalogless && CreateTableAsRelExists(ctas));
 }
 
 /* Some utility commands carry lists of names instead of RangeVars. */
@@ -403,7 +433,8 @@ check_table_element(Node *element)
 		check_target((RangeVar *) element);
 }
 
-static void
+/* Return true if IF NOT EXISTS has already completed the command. */
+static bool
 check_utility_targets(Node *node)
 {
 	List	   *targets = NIL;
@@ -413,20 +444,18 @@ check_utility_targets(Node *node)
 	{
 		case T_CreateStmt:
 		case T_CreateForeignTableStmt:
+			if (skip_create(((CreateStmt *) node)->relation,
+							 ((CreateStmt *) node)->if_not_exists))
+				return true;
 			foreach(lc, ((CreateStmt *) node)->tableElts)
 				check_table_element(lfirst(lc));
-			check_create(((CreateStmt *) node)->relation);
 			targets = ((CreateStmt *) node)->inhRelations;
 			break;
-		case T_CreateTableAsStmt:
-			check_create(((CreateTableAsStmt *) node)->into->rel);
-			break;
 		case T_ViewStmt:
-			check_create(((ViewStmt *) node)->view);
-			break;
+			return skip_create(((ViewStmt *) node)->view, false);
 		case T_CreateSeqStmt:
-			check_create(((CreateSeqStmt *) node)->sequence);
-			break;
+			return skip_create(((CreateSeqStmt *) node)->sequence,
+								((CreateSeqStmt *) node)->if_not_exists);
 		case T_RenameStmt:
 			{
 				RenameStmt *rename = (RenameStmt *) node;
@@ -492,8 +521,7 @@ check_utility_targets(Node *node)
 					Oid			oid = RangeVarGetRelid(index->relation, NoLock, true);
 
 					if (OidIsValid(oid) && isTempNamespace(get_rel_namespace(oid)))
-						ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
-										errmsg("relation \"%s\" already exists", index->idxname)));
+						return skip_existing_result(index->idxname, index->if_not_exists);
 				}
 				break;
 			}
@@ -533,6 +561,7 @@ check_utility_targets(Node *node)
 	foreach(lc, targets)
 		if (IsA(lfirst(lc), RangeVar))
 		check_target(lfirst_node(RangeVar, lc));
+	return false;
 }
 
 /* DO and CALL execute transient SPI commands, not stored query trees. */
@@ -594,8 +623,8 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, CreateTableAsStmt))
 	{
 		CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(node);
-
 		int32		vid = append_id(ctas);
+		bool		catalogless;
 
 		if (vid)
 		{
@@ -605,14 +634,11 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 					  (dest->mydest == DestSPI || dest->mydest == DestNone), text, params, env, qc);
 			return;
 		}
-		if (catalogless_option(ctas))
+		catalogless = catalogless_option(ctas);
+		if (skip_ctas(ctas, catalogless))
+			return;
+		if (catalogless)
 		{
-			if (ctas->if_not_exists && TempResultLookup(ctas->into->rel->relname))
-			{
-				ereport(NOTICE, (errcode(ERRCODE_DUPLICATE_TABLE),
-								 errmsg("relation \"%s\" already exists, skipping", ctas->into->rel->relname)));
-				return;
-			}
 			run_write(castNode(Query, ctas->query), ctas->into->rel, ctas->into, 0,
 					  false, false, text, params, env, qc);
 			return;
@@ -624,8 +650,9 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		readOnly = false;
 	}
 	if (Gp_role != GP_ROLE_EXECUTE && TempResultHasEntries() &&
-		!(IsA(node, DropStmt) && ((DropStmt *) node)->removeType == OBJECT_TABLE))
-		check_utility_targets(node);
+		!(IsA(node, DropStmt) && ((DropStmt *) node)->removeType == OBJECT_TABLE) &&
+		check_utility_targets(node))
+		return;
 	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, DropStmt) &&
 		((DropStmt *) node)->removeType == OBJECT_TABLE && TempResultHasEntries())
 	{
@@ -677,14 +704,16 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		if (query->commandType == CMD_UTILITY && IsA(query->utilityStmt, CreateTableAsStmt))
 		{
 			CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(query->utilityStmt);
+			bool		append = append_id(ctas) != 0;
+			bool		catalogless = !append && catalogless_option(ctas);
 
-			if (append_id(ctas) || catalogless_option(ctas))
+			if (!append && skip_ctas(ctas, catalogless))
+				return;
+			if (append || catalogless)
 				source = castNode(Query, ctas->query);
 			else
 			{
 				/* Pass the sanitized options on to EXPLAIN ANALYZE. */
-				if (TempResultHasEntries())
-					check_create(ctas->into->rel);
 				stmt = copyObject(stmt);
 				node = stmt->utilityStmt;
 				explain = castNode(ExplainStmt, node);

@@ -283,11 +283,8 @@ TempResultPrepareAppend(TempResultEntry *entry)
 }
 
 int32
-TempResultPrepareCreate(RangeVar *rv)
+TempResultPrepareCreate(void)
 {
-	const char *name = rv->relname;
-	Oid			tempns;
-
 	if (!OidIsValid(CataloglessScanFunction()))
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("catalogless extension is not installed in this database"),
@@ -308,22 +305,6 @@ TempResultPrepareCreate(RangeVar *rv)
 				 errmsg("catalogless temp tables are disabled"),
 				 errhint("A superuser can enable them with catalogless.enable.")));
 
-	if (TempResultLookup(name) != NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DUPLICATE_TABLE),
-				 errmsg("relation \"%s\" already exists", name)));
-
-	/* a regular temp relation of the same name would be shadowed */
-	tempns = LookupExplicitNamespace("pg_temp", true);
-	if (OidIsValid(tempns) && OidIsValid(get_relname_relid(name, tempns)))
-		ereport(ERROR,
-				(errcode(ERRCODE_DUPLICATE_TABLE),
-				 errmsg("relation \"%s\" already exists", name)));
-
-
-	/* One namespace per session; no relation/type/dependency rows per result. */
-	if (!TempNamespaceOidIsValid())
-		InitTempTableNamespace();
 	return TempResultAssignId();
 }
 
