@@ -728,7 +728,6 @@ RelationIsVisible(Oid relid)
 {
 	HeapTuple	reltup;
 	Form_pg_class relform;
-	Oid			relnamespace;
 	bool		visible;
 
 	reltup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
@@ -746,49 +745,41 @@ RelationIsVisible(Oid relid)
 
 	relform = (Form_pg_class) GETSTRUCT(reltup);
 
-	recomputeNamespacePath();
-
-	/*
-	 * Quick check: if it ain't in the path at all, it ain't visible. Items in
-	 * the system namespace are surely in the path and so we needn't even do
-	 * list_member_oid() for them.
-	 */
-	relnamespace = relform->relnamespace;
-	if (relnamespace != PG_CATALOG_NAMESPACE &&
-		!list_member_oid(activeSearchPath, relnamespace))
-		visible = false;
-	else
-	{
-		/*
-		 * If it is in the path, it might still not be visible; it could be
-		 * hidden by another relation of the same name earlier in the path. So
-		 * we must do a slow check for conflicting relations.
-		 */
-		char	   *relname = NameStr(relform->relname);
-		ListCell   *l;
-
-		visible = false;
-		foreach(l, activeSearchPath)
-		{
-			Oid			namespaceId = lfirst_oid(l);
-
-			if (namespaceId == relnamespace)
-			{
-				/* Found it first in path */
-				visible = true;
-				break;
-			}
-			if (OidIsValid(get_relname_relid(relname, namespaceId)))
-			{
-				/* Found something else first in path */
-				break;
-			}
-		}
-	}
+	visible = RelationNameIsVisible(NameStr(relform->relname),
+									relform->relnamespace);
 
 	ReleaseSysCache(reltup);
 
 	return visible;
+}
+
+/*
+ * Would a relation with this name in the given namespace be visible?
+ * Like RelationIsVisible, but the relation need not exist in pg_class.
+ * The caller resolves any conflict within the namespace itself.
+ */
+bool
+RelationNameIsVisible(const char *relname, Oid relnamespace)
+{
+	ListCell   *l;
+
+	recomputeNamespacePath();
+
+	/* Fast rejection for namespaces outside the search path. */
+	if (relnamespace != PG_CATALOG_NAMESPACE &&
+		!list_member_oid(activeSearchPath, relnamespace))
+		return false;
+
+	foreach(l, activeSearchPath)
+	{
+		Oid			namespaceId = lfirst_oid(l);
+
+		if (namespaceId == relnamespace)
+			return true;
+		if (OidIsValid(get_relname_relid(relname, namespaceId)))
+			break;
+	}
+	return false;
 }
 
 
