@@ -17,12 +17,14 @@
 
 #include "postgres.h"
 #include "catalogless.h"
+#include "catalog/pg_proc.h"
 #include "cdb/cdbplan.h"
 #include "cdb/cdbutil.h"
 #include "cdb/cdbvars.h"
 #include "optimizer/walkers.h"
 #include "parser/parsetree.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 
 bool		catalogless_planning_write = false;
@@ -46,7 +48,7 @@ typedef struct OrcaInputs
 
 /*
  * Check the original column definitions before translation to DXL loses
- * typmods and collations. The per-function override is safe only when every
+ * typmods and collations. Only use the distributed scan when every
  * marker call belongs to a validated RTE with constant arguments.
  */
 static bool
@@ -160,7 +162,6 @@ CataloglessPlanner(Query *query, const char *text, int options,
 	bool		saved_optimizer = optimizer;
 	bool		saved_direct_dispatch = gp_enable_direct_dispatch;
 	bool		saved_orca_dispatch = optimizer_enable_direct_dispatch;
-	OptimizerOptions opts;
 	OrcaInputs	inputs = {0};
 	bool		use_orca;
 
@@ -168,14 +169,14 @@ CataloglessPlanner(Query *query, const char *text, int options,
 		!(TempResultHasEntries() && CataloglessHasQuery(query)))
 		return next_planner(query, text, options, params, optimizerOptions);
 
-	opts = *optimizerOptions;
 	use_orca = optimizer && Gp_role == GP_ROLE_DISPATCH &&
 		(!query->intoPolicy || distributed_policy(query->intoPolicy)) &&
 		!unsupported_input((Node *) query, &inputs) &&
 		inputs.calls == list_length(inputs.entries);
-	if (use_orca && inputs.entries)
-		opts.distributed_tvfs = list_append_unique_oid(list_copy(opts.distributed_tvfs),
-													   CataloglessScanFunction());
+	/* An installation still at 1.3 has an EXECUTE ON ANY marker. */
+	if (use_orca && inputs.entries &&
+		func_exec_location(CataloglessScanFunction()) != PROEXECLOCATION_ALL_SEGMENTS)
+		use_orca = false;
 
 	/*
 	 * Virtual scans and writes need all segments. Disable direct dispatch
@@ -187,7 +188,7 @@ CataloglessPlanner(Query *query, const char *text, int options,
 		optimizer = use_orca;
 		gp_enable_direct_dispatch = false;
 		optimizer_enable_direct_dispatch = false;
-		result = next_planner(query, text, options, params, &opts);
+		result = next_planner(query, text, options, params, optimizerOptions);
 	}
 	PG_FINALLY();
 	{
