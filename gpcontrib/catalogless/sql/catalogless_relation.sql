@@ -13,13 +13,45 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- Scope, source and target handling in parse_relation_hook.
+-- Scope, source and target handling in parse_relation_hooks.
 SET catalogless.enable = on;
 BEGIN;
 CREATE TABLE public.cr_stage(i int, x int) DISTRIBUTED BY (i);
 INSERT INTO public.cr_stage VALUES (1, 0);
 CREATE TEMP TABLE cr_stage WITH (catalogless) AS
   SELECT 1 AS i, 7 AS x DISTRIBUTED BY (i);
+
+-- A function alone gets no row mark. Check the original locking clause
+-- in its own query, even when the outer command has no locking clause.
+SAVEPOINT locks;
+WITH locked AS (
+  SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') f(i int, x int)
+  FOR UPDATE
+) SELECT * FROM locked;
+ROLLBACK TO locks;
+INSERT INTO public.cr_stage
+  SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') f(i int, x int)
+  FOR SHARE;
+ROLLBACK TO locks;
+INSERT INTO cr_stage
+  SELECT * FROM catalogless.catalogless_scan(0 + 1, 'cr_stage') f(i int, x int)
+  FOR NO KEY UPDATE;
+ROLLBACK TO locks;
+SELECT * FROM (
+  SELECT * FROM ROWS FROM (generate_series(1, 1),
+    catalogless.catalogless_scan(1, 'cr_stage') AS (i int, x int))
+  FOR KEY SHARE
+) sub;
+ROLLBACK TO locks;
+PREPARE cr_lock(int) AS INSERT INTO public.cr_stage
+  SELECT * FROM catalogless.catalogless_scan($1, 'cr_stage') f(i int, x int)
+  FOR UPDATE;
+ROLLBACK TO locks;
+RELEASE locks;
+
+-- Ordinary functions stay usable. A lock on h does not apply to s.
+SELECT i FROM generate_series(1, 1) g(i) FOR SHARE;
+SELECT s.x FROM public.cr_stage h JOIN cr_stage s ON h.i = s.i FOR UPDATE OF h;
 
 -- The CTE hides the source name, but cannot be the modification target.
 WITH cr_stage AS (SELECT 2 AS i, 8 AS x)

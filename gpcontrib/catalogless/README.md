@@ -19,8 +19,10 @@ limitations under the License.
 
 Load `catalogless` through `shared_preload_libraries` on the coordinator
 and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
-in the target database. The server must include `parse_relation_hook`
-and the MPP plan and workfile fixes used by this extension.
+in the target database. The server must include the typed `parse_relation_hooks`
+interface and the MPP plan and workfile fixes used by this extension.
+Build and install the server and module together on every node. The
+earlier single-callback binary is incompatible with this parser API.
 
 For an upgrade from 1.0 or 1.1, install the library and SQL scripts on all
 nodes, restart the cluster, then run `ALTER EXTENSION catalogless UPDATE TO
@@ -129,6 +131,11 @@ physical copy of replicated data. For readable units use
 `SELECT pg_size_pretty(catalogless.table_size('stage'))`. The function
 resolves the name in this session and checks ownership. It raises an error
 if the name resolves to an ordinary table.
+
+Catalogless results do not support row locks. A locking clause that covers
+a catalogless source fails during analysis, including inside a CTE or the
+source of an INSERT. In a join, use `FOR UPDATE OF h` to lock only the
+ordinary table aliased as `h`.
 
 ## Storage and visibility
 

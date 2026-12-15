@@ -72,21 +72,28 @@ catalog entries are tested. VACUUM runtime and long-term bloat are unmeasured.
 
 ## Statement analysis and execution
 
-The server exposes a single `parse_relation_hook` with two call sites.
+The extension registers one `ParseRelationHooks` structure through
+`parse_relation_hooks`. Each optional method has its own return type.
 
 * For a table in `FROM`, the parser first looks for a visible CTE or
   query-local ephemeral named relation. If neither matches, it passes the
-  `RangeVar` to the hook with `CMD_SELECT` and a null statement. For example,
+  `RangeVar` to `transformFrom`, which returns a raw FROM item. For example,
   `FROM stage AS s` can become `FROM catalogless.catalogless_scan(42, 'stage')
   AS s(id integer, k integer)`. The parser analyzes this new `RangeFunction`
   just like a function in SQL. It handles joins, nested queries, CTE scopes
   and aliases. The extension leaves the original tree intact for reanalysis.
-* For a modification target the hook receives the command type and raw
-  statement. A local ENR still hides the target. A CTE can hide a source
-  with the same name while the target remains writable. For an append, the
-  extension returns an analyzed `Query` for the whole INSERT. It rejects
-  UPDATE, DELETE and MERGE against a catalogless target before catalog
-  lookup, so these commands cannot fall through to a permanent namesake.
+* For a modification target `transformTarget` receives the command type and
+  the read-only raw statement. A local ENR still hides the target. A CTE
+  can hide a source with the same name while the target remains writable.
+  For an append, the extension returns an analyzed `Query` for the whole
+  INSERT. It rejects UPDATE, DELETE and MERGE against a catalogless target
+  before catalog lookup, so these commands cannot fall through to a
+  permanent namesake.
+* `checkFunctionLock` inspects function sources covered by a row lock.
+  Core normally skips these sources without recording a row mark. Checking
+  the function OID in `transformLockingClause` catches explicit marker calls
+  in CTEs, INSERT sources and subqueries even before parameter binding.
+  A lock targeting a separate heap table leaves the function untouched.
 
 If the name does not match, the extension calls the previous hook, if any.
 A null result continues normal analysis. A qualified
@@ -137,9 +144,7 @@ materialized views. Rules, policies and SQL function bodies can bypass that
 hook. For those objects the existing object access hook checks dependencies
 on the marker in `pg_depend` after creation or alteration, before commit.
 This check also works when the session has no catalogless tables.
-A lock on a subquery that
-includes a catalogless source is rejected. An explicit FOR UPDATE OF can
-still target a separate ordinary table. For export, use
+For export, use
 `COPY (SELECT * FROM stage) TO STDOUT`. Direct `COPY stage` requires a
 catalog relation and is rejected. Catalog lookup is unchanged. For example,
 `to_regclass('stage')` returns the OID of a visible catalog relation with that
@@ -194,7 +199,7 @@ command reached that writer.
 ## Server changes and limits
 
 The hook is declared in `parser/parse_relation.h`. Its call sites are in
-`parse_clause.c` for sources and `analyze.c` for targets. The planner sees
+`parse_clause.c` for sources and `analyze.c` for targets and locks. The planner sees
 an ordinary `RTE_FUNCTION` and needs no new relation kind or path handling.
 The MPP plan mutator in cdbplan.c copies CustomScan children and private
 data. In fd.c, FileWrite releases unused workfile reservations immediately

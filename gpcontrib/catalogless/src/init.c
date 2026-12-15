@@ -38,7 +38,6 @@ ProcessUtility_hook_type catalogless_prev_utility;
 planner_hook_type catalogless_prev_planner;
 set_rel_pathlist_hook_type catalogless_prev_pathlist;
 ExecutorStart_hook_type catalogless_prev_start;
-parse_relation_hook_type catalogless_prev_relation;
 bool		catalogless_deny_references = false;
 static post_parse_analyze_hook_type previous_post_parse;
 static object_access_hook_type previous_object_access;
@@ -92,8 +91,6 @@ catalogless_post_parse(ParseState *state, Query *query, JumbleState *jumble)
 {
 	if (previous_post_parse)
 		previous_post_parse(state, query, jumble);
-	if (query->commandType == CMD_SELECT && state->p_locking_clause)
-		CataloglessCheckLocks(state, query);
 	if (catalogless_deny_references && query->commandType != CMD_UTILITY &&
 		CataloglessHasQuery(query))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -132,6 +129,5 @@ _PG_init(void)
 	set_rel_pathlist_hook = CataloglessSetRelPathlist;
 	catalogless_prev_start = ExecutorStart_hook;
 	ExecutorStart_hook = CataloglessExecutorStart;
-	catalogless_prev_relation = parse_relation_hook;
-	parse_relation_hook = CataloglessParseRelation;
+	CataloglessRegisterParser();
 }

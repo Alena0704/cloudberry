@@ -135,8 +135,7 @@ extern void TempResultAcquireRef(const char *name, int32 vid, MemoryContext cont
 extern void CataloglessRegisterScanMethods(void);
 extern bool CataloglessIsRTE(RangeTblEntry *rte, int32 *vid);
 extern TempResultEntry *CataloglessRTEEntry(RangeTblEntry *rte);
-extern Node *CataloglessParseRelation(ParseState *, const RangeVar *, CmdType, Node *);
-extern void CataloglessCheckLocks(ParseState *, Query *);
+extern void CataloglessRegisterParser(void);
 extern Query *CataloglessTransformInsert(ParseState *, const InsertStmt *, TempResultEntry *);
 extern PlannedStmt *CataloglessPlanner(Query *, const char *, int, ParamListInfo, OptimizerOptions *);
 extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeTblEntry *);
@@ -155,7 +154,6 @@ extern ProcessUtility_hook_type catalogless_prev_utility;
 extern planner_hook_type catalogless_prev_planner;
 extern set_rel_pathlist_hook_type catalogless_prev_pathlist;
 extern ExecutorStart_hook_type catalogless_prev_start;
-extern parse_relation_hook_type catalogless_prev_relation;
 extern Oid	CataloglessScanFunction(void);
 
 #endif							/* CATALOGLESS_H */
