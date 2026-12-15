@@ -416,19 +416,16 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
 
 /* Let setTargetTable enforce the existing restriction on ENR targets. */
 static Query *
-transformRelationTarget(ParseState *pstate, Node *stmt, RangeVar *target,
+transformRelationTarget(ParseState *pstate, const Node *stmt, const RangeVar *target,
 						CmdType command)
 {
 	Query	   *replacement;
 
-	if (!target->schemaname && scanNameSpaceForENR(pstate, target->relname))
+	if (!parse_relation_hooks || !parse_relation_hooks->transformTarget ||
+		(!target->schemaname && scanNameSpaceForENR(pstate, target->relname)))
 		return NULL;
-	if (parse_relation_hooks && parse_relation_hooks->transformTarget)
-		replacement = parse_relation_hooks->transformTarget(pstate, target, command, stmt);
-	else if (parse_relation_hook)
-		replacement = (Query *) parse_relation_hook(pstate, target, command, stmt);
-	else
-		return NULL;
+
+	replacement = parse_relation_hooks->transformTarget(pstate, target, command, stmt);
 	if (replacement && !IsA(replacement, Query))
 		elog(ERROR, "parse_relation_hooks did not return a Query for a target");
 	return replacement;

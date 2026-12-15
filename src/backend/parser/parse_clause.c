@@ -61,7 +61,6 @@
 #include "utils/syscache.h"
 
 const ParseRelationHooks *parse_relation_hooks = NULL;
-parse_relation_hook_type parse_relation_hook = NULL;
 
 static int	extractRemainingColumns(ParseState *pstate,
 									ParseNamespaceColumn *src_nscolumns,
@@ -1287,14 +1286,9 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 		/* Check if it's a CTE or tuplestore reference */
 		nsitem = getNSItemForSpecialRelationTypes(pstate, rv);
 
-		if (!nsitem)
+		if (!nsitem && parse_relation_hooks && parse_relation_hooks->transformFrom)
 		{
-			Node	   *replacement = NULL;
-
-			if (parse_relation_hooks && parse_relation_hooks->transformFrom)
-				replacement = parse_relation_hooks->transformFrom(pstate, rv);
-			else if (parse_relation_hook)
-				replacement = parse_relation_hook(pstate, rv, CMD_SELECT, NULL);
+			Node	   *replacement = parse_relation_hooks->transformFrom(pstate, rv);
 
 			if (replacement)
 			{

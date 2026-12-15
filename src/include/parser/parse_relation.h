@@ -45,12 +45,6 @@ typedef struct ParseRelationHooks
 
 extern PGDLLIMPORT const ParseRelationHooks *parse_relation_hooks;
 
-/* Retained until callers have moved to the typed interface. */
-typedef Node *(*parse_relation_hook_type) (ParseState *pstate,
-										   const RangeVar *rv,
-										   CmdType command, Node *stmt);
-extern PGDLLIMPORT parse_relation_hook_type parse_relation_hook;
-
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
 	"specified number of columns in WITH query \"%s\" must not " \
 	"exceed the number of available columns"
