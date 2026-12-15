@@ -21,6 +21,18 @@ INSERT INTO public.cr_stage VALUES (1, 0);
 CREATE TEMP TABLE cr_stage WITH (catalogless) AS
   SELECT 1 AS i, 7 AS x DISTRIBUTED BY (i);
 
+-- Catalog lookups keep their OID semantics. Segment scans must never
+-- read a hidden namesake implicitly. An explicit schema still works.
+SAVEPOINT names;
+SELECT x FROM gp_dist_random('cr_stage');
+ROLLBACK TO names;
+SELECT x FROM gp_dist_random('public.cr_stage');
+SELECT 'cr_stage'::regclass = 'public.cr_stage'::regclass AS same_oid;
+SET LOCAL search_path = public, pg_temp;
+SELECT x FROM gp_dist_random('cr_stage');
+ROLLBACK TO names;
+RELEASE names;
+
 -- A function alone gets no row mark. Check the original locking clause
 -- in its own query, even when the outer command has no locking clause.
 SAVEPOINT locks;

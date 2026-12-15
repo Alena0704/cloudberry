@@ -125,6 +125,11 @@ a catalogless `stage`, the following lookups can differ from `FROM stage`.
 Use `CREATE TEMP TABLE IF NOT EXISTS` for conditional creation. Testing
 `to_regclass()` first can miss a catalogless table or find a permanent one.
 
+`gp_dist_random` requires a catalog relation. If `stage` resolves to a
+catalogless table, `gp_dist_random('stage')` raises an error. Specify
+`gp_dist_random('public.stage')` to scan a permanent namesake on the
+segments, or use `FROM stage` to read the catalogless table.
+
 Use `SELECT catalogless.table_size('pg_temp.stage')` to get the total size in
 bytes of the table's workfiles, including headers, command markers and each
 physical copy of replicated data. For readable units use

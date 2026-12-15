@@ -96,7 +96,12 @@ The extension registers one `ParseRelationHooks` structure through
   A lock targeting a separate heap table leaves the function untouched.
 
 If the name does not match, the extension calls the previous hook, if any.
-A null result continues normal analysis. A qualified
+A null result continues normal analysis. The special parser path for
+`gp_dist_random` also asks the provider about its argument. It can only
+mark a real relation for a segment scan, so it rejects a replacement and
+leaves explicitly qualified catalog relations accessible.
+
+A qualified
 `pg_temp.stage` or the session's actual temporary schema name can be used
 in FROM. Use `stage.id` or an alias for columns.
 Three-part column names such as `pg_temp.stage.id` are unsupported. When
