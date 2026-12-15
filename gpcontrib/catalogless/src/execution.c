@@ -27,35 +27,33 @@ PlannedStmt *
 CataloglessPlanner(Query *query, const char *text, int options,
 				   ParamListInfo params, OptimizerOptions *optimizerOptions)
 {
+	planner_hook_type next_planner = catalogless_prev_planner ?
+		catalogless_prev_planner : standard_planner;
 	PlannedStmt *result;
 	bool		saved_optimizer = optimizer;
-	bool		force_postgres = catalogless_force_planner ||
-		(TempResultHasEntries() && CataloglessHasQuery(query));
+	bool		saved_direct_dispatch = gp_enable_direct_dispatch;
 
+	if (!catalogless_force_planner &&
+		!(TempResultHasEntries() && CataloglessHasQuery(query)))
+		return next_planner(query, text, options, params, optimizerOptions);
+
+	/*
+	 * Virtual scans and writes need all segments.  Disable direct dispatch
+	 * before planning.  Other hooks may size runtime filters from a slice's
+	 * dispatch set, so widening it afterwards can lose matches.
+	 */
 	PG_TRY();
 	{
-		if (force_postgres)
-			optimizer = false;
-		result = catalogless_prev_planner ?
-			catalogless_prev_planner(query, text, options, params, optimizerOptions) :
-			standard_planner(query, text, options, params, optimizerOptions);
+		optimizer = false;
+		gp_enable_direct_dispatch = false;
+		result = next_planner(query, text, options, params, optimizerOptions);
 	}
 	PG_FINALLY();
 	{
 		optimizer = saved_optimizer;
+		gp_enable_direct_dispatch = saved_direct_dispatch;
 	}
 	PG_END_TRY();
-	if (force_postgres)
-	{
-		int			i;
-
-		/* A virtual scan cannot participate in catalog-based direct dispatch. */
-		for (i = 0; i < result->numSlices; i++)
-		{
-			result->slices[i].directDispatch.isDirectDispatch = false;
-			result->slices[i].directDispatch.contentIds = NIL;
-		}
-	}
 	return result;
 }
 
