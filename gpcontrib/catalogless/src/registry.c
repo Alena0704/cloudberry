@@ -144,6 +144,9 @@ TempResultHasEntries(void)
 		hash_seq_init(&status, tempResultHash);
 		while ((entry = hash_seq_search(&status)) != NULL)
 			forget_entry(entry);
+		list_free_deep(tempResultUndo);
+		tempResultUndo = NIL;
+		have_changes = false;
 		ResetPlanCache();
 		return false;
 	}
@@ -670,6 +673,10 @@ restore_position(TempResultEntry *entry, const TempResultState *saved)
 	return hidden;
 }
 
+/*
+ * XACT_EVENT_COMMIT runs after the WAL commit record.  Nothing on this
+ * cleanup path may throw ERROR once the transaction has committed.
+ */
 static void
 finish_changes(bool commit)
 {
@@ -731,20 +738,25 @@ TempResultXactCallback(XactEvent event, void *arg)
 				prepared_xid = GetTopTransactionIdIfAny();
 			break;
 		case XACT_EVENT_PRE_COMMIT:
+		case XACT_EVENT_ABORT:
 			TempResultCloseReaders();
-			if (TransactionIdIsValid(prepared_xid))
+
+			/*
+			 * The command finishing a prepared transaction can itself fail
+			 * after the prepared XID committed.  Follow its CLOG status even
+			 * on abort.  Ordinary commits still wait for XACT_EVENT_COMMIT.
+			 */
+			if (TransactionIdIsValid(prepared_xid) || event == XACT_EVENT_ABORT)
 			{
-				finish_changes(TransactionIdDidCommit(prepared_xid));
+				bool		committed = TransactionIdIsValid(prepared_xid) &&
+					TransactionIdDidCommit(prepared_xid);
+
 				prepared_xid = InvalidTransactionId;
+				finish_changes(committed);
 			}
 			break;
 		case XACT_EVENT_COMMIT:
 			finish_changes(true);
-			break;
-		case XACT_EVENT_ABORT:
-			TempResultCloseReaders();
-			prepared_xid = InvalidTransactionId;
-			finish_changes(false);
 			break;
 		default:
 			break;
