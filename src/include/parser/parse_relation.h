@@ -39,8 +39,6 @@
  */
 typedef struct ParseRelationHooks
 {
-	/* Temporary source compatibility for the existing caller. */
-	Node	   *(*transformFrom) (ParseState *pstate, const RangeVar *rv);
 	dlist_node	node;
 	bool		(*resolveFrom) (ParseState *pstate, const RangeVar *rv,
 								  Node **replacement);
@@ -50,7 +48,6 @@ typedef struct ParseRelationHooks
 									  const LockingClause *clause);
 } ParseRelationHooks;
 
-extern PGDLLIMPORT const ParseRelationHooks *parse_relation_hooks;
 extern void register_parse_relation_hooks(ParseRelationHooks *hooks);
 extern void unregister_parse_relation_hooks(ParseRelationHooks *hooks);
 

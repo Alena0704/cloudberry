@@ -113,9 +113,6 @@ static bool isQueryUsingTempRelation_walker(Node *node, void *context);
 /* Shared by FROM, DML target resolution and row-lock validation. */
 static dlist_head relation_hooks = DLIST_STATIC_INIT(relation_hooks);
 
-/* Fall back to the original hook while its caller migrates. */
-const ParseRelationHooks *parse_relation_hooks = NULL;
-
 void
 register_parse_relation_hooks(ParseRelationHooks *hooks)
 {
@@ -154,16 +151,6 @@ transformRelationFrom(ParseState *pstate, const RangeVar *rv, Node **replacement
 		}
 		return true;
 	}
-	if (parse_relation_hooks && parse_relation_hooks->transformFrom)
-	{
-		Node	   *item = parse_relation_hooks->transformFrom(pstate, rv);
-
-		if (item && (item == (const Node *) rv || IsA(item, Query)))
-			elog(ERROR, "transformFrom returned an invalid FROM item");
-		if (replacement)
-			*replacement = item;
-		return item != NULL;
-	}
 	return false;
 }
 
@@ -174,7 +161,7 @@ transformRelationTarget(ParseState *pstate, const Node *stmt,
 	dlist_mutable_iter iter;
 
 	/* Leave local ENR targets to setTargetTable for the normal error. */
-	if ((dlist_is_empty(&relation_hooks) && !parse_relation_hooks) ||
+	if (dlist_is_empty(&relation_hooks) ||
 		(!target->schemaname && scanNameSpaceForENR(pstate, target->relname)))
 		return NULL;
 
@@ -193,8 +180,6 @@ transformRelationTarget(ParseState *pstate, const Node *stmt,
 			return query;
 		}
 	}
-	if (parse_relation_hooks && parse_relation_hooks->transformTarget)
-		return parse_relation_hooks->transformTarget(pstate, target, command, stmt);
 	return NULL;
 }
 
@@ -211,8 +196,6 @@ checkRelationFunctionLock(ParseState *pstate, const RangeTblEntry *rte,
 		if (hooks->checkFunctionLock)
 			hooks->checkFunctionLock(pstate, rte, clause);
 	}
-	if (parse_relation_hooks && parse_relation_hooks->checkFunctionLock)
-		parse_relation_hooks->checkFunctionLock(pstate, rte, clause);
 }
 
 /*
