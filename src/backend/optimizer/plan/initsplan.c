@@ -17,6 +17,7 @@
 #include "postgres.h"
 
 #include "catalog/pg_class.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "cdb/cdbvars.h"
 #include "nodes/makefuncs.h"
@@ -2932,8 +2933,31 @@ rel_need_to_separate_outer_query_restrictinfos(PlannerInfo *root, RelOptInfo *re
 			return true;
 
 		case RTE_FUNCTION:
-			/* XXX: depends on EXECUTE ON directive */
-			return false;
+			{
+				RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+				ListCell   *lc;
+
+				/*
+				 * A fixed-location function cannot follow the outer query.
+				 * Apply correlated filters above the Motion. Outer parameters
+				 * in the arguments themselves are still checked when building
+				 * the FunctionScan path.
+				 */
+				foreach(lc, rte->functions)
+				{
+					Node	   *expr = lfirst_node(RangeTblFunction, lc)->funcexpr;
+
+					if (IsA(expr, FuncExpr))
+					{
+						char		location = func_exec_location(((FuncExpr *) expr)->funcid);
+
+						if (location == PROEXECLOCATION_ALL_SEGMENTS ||
+							location == PROEXECLOCATION_COORDINATOR)
+							return true;
+					}
+				}
+				return false;
+			}
 
 		case RTE_VALUES:
 			return false;
