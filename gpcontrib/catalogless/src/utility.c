@@ -34,6 +34,7 @@
 #include "nodes/makefuncs.h"
 #include "optimizer/walkers.h"
 #include "rewrite/rewriteHandler.h"
+#include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/resgroup.h"
@@ -222,14 +223,35 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 	FreeTupleDesc(storedesc);
 }
 
+/*
+ * CdbDispatchCommand sends SQL text to the writer, which starts a local
+ * portal without a QueryDispatchDesc.  A user SELECT or INSERT can also run
+ * on a writer QE, but its dispatched plan must never mutate the registry.
+ */
+static void
+check_writer_command(const char *name)
+{
+	if (Gp_role != GP_ROLE_EXECUTE || !Gp_is_writer ||
+		ActivePortal == NULL || ActivePortal->ddesc != NULL)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("%s is restricted to dispatched writer commands", name)));
+}
+
 PG_FUNCTION_INFO_V1(catalogless_drop_internal);
 Datum
 catalogless_drop_internal(PG_FUNCTION_ARGS)
 {
-	if (Gp_role != GP_ROLE_EXECUTE || !Gp_is_writer)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("catalogless_drop_internal is restricted to dispatched writer commands")));
+	check_writer_command("catalogless_drop_internal");
 	TempResultRemove(text_to_cstring(PG_GETARG_TEXT_PP(0)), PG_GETARG_INT32(1));
+	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(catalogless_discard_internal);
+Datum
+catalogless_discard_internal(PG_FUNCTION_ARGS)
+{
+	check_writer_command("catalogless_discard_internal");
+	TempResultDiscard();
 	PG_RETURN_VOID();
 }
 
@@ -539,13 +561,25 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 	{
 		DiscardMode target = ((DiscardStmt *) node)->target;
 
-		call_utility(stmt, text, readOnly, context, params, env, dest, qc);
-		if ((target == DISCARD_TEMP || target == DISCARD_ALL) && TempResultHasEntries())
-		{
-			/* Only DISCARD TEMP is dispatched by core. */
-			if (target == DISCARD_ALL && Gp_role == GP_ROLE_DISPATCH)
-				CdbDispatchCommand("DISCARD TEMP", DF_NEED_TWO_PHASE, NULL);
+		/*
+		 * Reject busy results before core touches the temp namespace or
+		 * dispatches DISCARD TEMP.  Our drops roll back with the command.
+		 */
+		if (target == DISCARD_TEMP)
 			TempResultDiscard();
+
+		call_utility(stmt, text, readOnly, context, params, env, dest, qc);
+
+		/*
+		 * DISCARD ALL closes portals first and deliberately leaves ordinary
+		 * QE temp namespaces alone.  Only discard our writer state there.
+		 */
+		if (target == DISCARD_ALL && TempResultHasEntries())
+		{
+			TempResultDiscard();
+			if (Gp_role == GP_ROLE_DISPATCH)
+				CdbDispatchCommand("SELECT catalogless.catalogless_discard_internal()",
+								   DF_CANCEL_ON_ERROR | DF_NEED_TWO_PHASE | DF_WITH_SNAPSHOT, NULL);
 		}
 		return;
 	}

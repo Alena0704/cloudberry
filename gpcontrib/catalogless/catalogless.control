@@ -14,7 +14,7 @@
 # limitations under the License.
 
 comment = 'session-local distributed catalogless temporary results'
-default_version = '1.0'
+default_version = '1.1'
 module_pathname = '$libdir/catalogless'
 relocatable = false
 schema = catalogless

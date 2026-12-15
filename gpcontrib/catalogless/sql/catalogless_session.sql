@@ -62,6 +62,52 @@ EXECUTE cls_read;
 DEALLOCATE cls_read;
 DEALLOCATE cls_add;
 
+-- A held portal materializes the remainder at commit.
+BEGIN;
+DECLARE cls_hold CURSOR WITH HOLD FOR SELECT i FROM cls WHERE i <= 3 ORDER BY i;
+FETCH 1 FROM cls_hold;
+COMMIT;
+FETCH ALL FROM cls_hold;
+CLOSE cls_hold;
+
+-- A live reader must stop DISCARD TEMP before core clears the namespace.
+CREATE TEMP TABLE cls_heap AS SELECT 17 AS i DISTRIBUTED BY (i);
+BEGIN;
+DECLARE cls_busy CURSOR FOR SELECT i FROM cls ORDER BY i;
+SAVEPOINT before_discard;
+DISCARD TEMP;
+ROLLBACK TO before_discard;
+FETCH 2 FROM cls_busy;
+CLOSE cls_busy;
+COMMIT;
+SELECT i FROM cls_heap;
+-- An ordinary distributed plan may run on a writer QE too.
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO cls_heap
+      SELECT i + length(catalogless.catalogless_discard_internal()::text) FROM cls_heap;
+    RAISE EXCEPTION 'user query discarded writer state';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%catalogless_discard_internal%' THEN RAISE; END IF;
+  END;
+  BEGIN
+    PERFORM catalogless.catalogless_drop_internal('missing', 1) FROM cls_heap;
+    RAISE EXCEPTION 'user query entered the internal drop function';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%catalogless_drop_internal%' THEN RAISE; END IF;
+  END;
+END $$;
+SELECT count(*) FROM cls;
+DROP TABLE cls_heap;
+
+-- The coordinator rejects user PREPARE before the pre-prepare callback.
+BEGIN;
+INSERT INTO cls VALUES (88);
+PREPARE TRANSACTION 'catalogless_session_prepare';
+ROLLBACK;
+SELECT count(*), sum(i) FROM cls;
+
 -- Exercise all actions together, including empty readers after DELETE ROWS.
 BEGIN;
 CREATE TEMP TABLE cls_keep WITH (catalogless) ON COMMIT PRESERVE ROWS AS
@@ -108,6 +154,9 @@ INSERT INTO cls VALUES (10);
 SELECT count(*) FROM cls;
 DISCARD TEMP;
 CREATE TEMP TABLE cls WITH (catalogless) AS SELECT 20 AS i DISTRIBUTED REPLICATED;
+SELECT * FROM cls;
+-- Direct calls must not silently clear the session.
+SELECT catalogless.catalogless_discard_internal();
 SELECT * FROM cls;
 DISCARD ALL;
 SET catalogless.enable = on;
