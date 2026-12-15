@@ -131,7 +131,7 @@ extern void TempResultCloseReaders(void);
 #define CATALOGLESS_WRITE_NODE "CataloglessWrite"
 
 extern bool CataloglessTempNamespaceFirst(const char *name);
-extern int32 TempResultPrepareCreate(RangeVar *rv);
+extern int32 TempResultPrepareCreate(void);
 extern void TempResultPrepareAppend(TempResultEntry *entry);
 extern void TempResultCheckCanDrop(const TempResultEntry *entry);
 extern void TempResultAcquireRef(const char *name, int32 vid, MemoryContext context);
