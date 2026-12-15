@@ -14,12 +14,14 @@
 # limitations under the License.
 
 MODULE_big = catalogless
-OBJS = src/init.o src/nodes.o src/registry.o src/storage.o src/parse.o \
+OBJS = src/init.o src/nodes.o src/registry.o src/storage.o src/parse.o src/insert.o \
 	src/scan.o src/execution.o src/utility.o
 EXTENSION = catalogless
 DATA = catalogless--1.0.sql
 PGFILEDESC = "catalogless - transaction-local distributed temporary results"
 PG_CPPFLAGS = -I$(srcdir)/include
+REGRESS = catalogless_extension catalogless_temp catalogless_security catalogless_insert catalogless_subxact catalogless_workfiles
+REGRESS_OPTS = --load-extension=catalogless
 
 ifdef USE_PGXS
 PG_CONFIG ?= pg_config

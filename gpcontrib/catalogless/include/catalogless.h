@@ -112,6 +112,7 @@ extern void TempResultCloseReader(TempResultStream *stream);
 extern void TempResultCloseReaders(void);
 
 /* The extension owns every catalogless plan and utility payload. */
+#define CATALOGLESS_APPEND_OPTION "catalogless_append"
 #define CATALOGLESS_READ_NODE "CataloglessRead"
 #define CATALOGLESS_WRITE_NODE "CataloglessWrite"
 
@@ -125,6 +126,7 @@ extern bool CataloglessIsRTE(RangeTblEntry *rte, int32 *vid);
 extern TempResultEntry *CataloglessRTEEntry(RangeTblEntry *rte);
 extern Node *CataloglessParseRelation(ParseState *, const RangeVar *, CmdType, Node *);
 extern void CataloglessCheckLocks(ParseState *, Query *);
+extern Query *CataloglessTransformInsert(ParseState *, const InsertStmt *, TempResultEntry *);
 extern PlannedStmt *CataloglessPlanner(Query *, const char *, int, ParamListInfo, OptimizerOptions *);
 extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeTblEntry *);
 extern void CataloglessExecutorStart(QueryDesc *, int);

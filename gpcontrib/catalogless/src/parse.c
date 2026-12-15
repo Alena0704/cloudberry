@@ -222,9 +222,11 @@ CataloglessParseRelation(ParseState *pstate, const RangeVar *rv,
 
 	if (stmt)
 	{
+		if (command == CMD_INSERT)
+			return (Node *) CataloglessTransformInsert(pstate, (InsertStmt *) stmt, entry);
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("\"%s\" is a catalogless temp table", rv->relname),
-						errdetail("Catalogless temp tables support SELECT and DROP TABLE."),
+						errdetail("Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE."),
 						parser_errposition(pstate, rv->location)));
 	}
 
