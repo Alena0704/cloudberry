@@ -67,8 +67,18 @@ typedef struct TempResultName
 {
 	char		name[NAMEDATALEN];
 	TempResultEntry *visible;
+	SegmentName *shared;
 	int			refs;			/* includes identities hidden by DROP */
 } TempResultName;
+
+/* Reuse the same reserved slot on rollback. Abort must not allocate. */
+static void
+set_visible(TempResultName *binding, TempResultEntry *entry)
+{
+	binding->visible = entry;
+	if (binding->shared)
+		TempResultSetNameVisible(binding->shared, entry != NULL);
+}
 
 /* Per-session state, all in TopMemoryContext */
 static HTAB *tempResultNames = NULL;
@@ -226,17 +236,22 @@ TempResultLookupId(const char *name, int32 vid)
 TempResultEntry *
 TempResultResolve(const RangeVar *rv)
 {
-	TempResultEntry *entry;
+	TempResultEntry *entry = NULL;
 
-	if (!TempResultHasEntries())
-		return NULL;
+	if (Gp_role == GP_ROLE_EXECUTE)
+	{
+		if (!TempResultHasSegmentName(rv->relname))
+			return NULL;
+	}
+	else
+	{
+		entry = TempResultLookup(rv->relname);
+		if (!entry)
+			return NULL;
+	}
 
 	if (rv->catalogname != NULL &&
 		strcmp(rv->catalogname, get_database_name(MyDatabaseId)) != 0)
-		return NULL;
-
-	entry = TempResultLookup(rv->relname);
-	if (entry == NULL)
 		return NULL;
 
 	if (rv->schemaname != NULL)
@@ -244,7 +259,7 @@ TempResultResolve(const RangeVar *rv)
 		if (!isTempNamespace(LookupExplicitNamespace(rv->schemaname, true)))
 			return NULL;
 	}
-	else
+	else if (Gp_role != GP_ROLE_EXECUTE)
 	{
 		Oid			temp,
 					toast;
@@ -254,6 +269,17 @@ TempResultResolve(const RangeVar *rv)
 			return NULL;
 	}
 
+	/*
+	 * A reused reader gang can have a different search_path after SET LOCAL.
+	 * Require an explicit catalog schema for ambiguous SPI references on
+	 * QEs. Only the coordinator can resolve a virtual name for dispatch.
+	 */
+	if (Gp_role == GP_ROLE_EXECUTE)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot resolve catalogless temp table \"%s\" in SQL parsed on a segment",
+						rv->relname),
+				 errhint("Pass the value from the outer query or specify the schema of the intended catalog relation.")));
 	return entry;
 }
 
@@ -407,13 +433,19 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 
 	binding = hash_search(tempResultNames, entry->name, HASH_ENTER, &found);
 	if (!found)
+	{
 		binding->refs = 0;
+		binding->visible = NULL;
+		binding->shared = NULL;
+	}
 	else if (binding->visible)
 		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
 						errmsg("relation \"%s\" already exists", name)));
 	binding->refs++;
-	binding->visible = entry;
 	entry->binding = binding;
+	if (!found && Gp_role == GP_ROLE_EXECUTE)
+		binding->shared = TempResultReserveName(name);
+	set_visible(binding, entry);
 
 	/* cached plans may have resolved this name to something else */
 	if (Gp_role != GP_ROLE_EXECUTE)
@@ -480,8 +512,7 @@ TempResultCheckCanDrop(const TempResultEntry *entry)
 
 /*
  * Resolve every DROP target on the QD before removing any entries.  Carry its
- * virtual id to all QEs, including those outside the result's distribution
- * policy: they have no local entry and must not fall through to catalog DDL.
+ * virtual id to all QEs, including the ones holding only a name reservation.
  * Zero marks an ordinary catalog object.  Keep the list parallel to objects.
  */
 List *
@@ -504,7 +535,7 @@ TempResultResolveDrop(DropStmt *stmt)
 	return ids;
 }
 
-/* Remove the shared paths before the VFD layer closes interXact files. */
+/* Release names and paths before the VFD layer closes interXact files. */
 static void
 TempResultExit(int code, Datum arg)
 {
@@ -513,7 +544,7 @@ TempResultExit(int code, Datum arg)
 
 	hash_seq_init(&status, tempResultHash);
 	while ((entry = hash_seq_search(&status)) != NULL)
-		TempResultCloseWriter(entry);
+		forget_entry(entry);
 }
 
 static void
@@ -530,10 +561,14 @@ forget_entry(TempResultEntry *entry)
 
 		/* Undo may already have restored another identity with this name. */
 		if (binding->visible == entry)
-			binding->visible = NULL;
+			set_visible(binding, NULL);
 		Assert(binding->refs > 0);
 		if (--binding->refs == 0)
+		{
+			if (binding->shared)
+				TempResultReleaseName(binding->shared);
 			hash_search(tempResultNames, entry->name, HASH_REMOVE, NULL);
+		}
 		entry->binding = NULL;
 	}
 	if (tupdesc)
@@ -550,7 +585,7 @@ hide_entry(TempResultEntry *entry)
 	TempResultRemember(entry, true);
 	have_changes = true;
 	Assert(entry->binding->visible == entry);
-	entry->binding->visible = NULL;
+	set_visible(entry->binding, NULL);
 	entry->dropped = true;
 	if (GetCurrentTransactionNestLevel() == 1 && !entry->committed.existed)
 		forget_entry(entry);
@@ -588,7 +623,7 @@ TempResultRemove(const char *name, int32 vid)
 	TempResultEntry *entry;
 
 	entry = TempResultLookup(name);
-	/* A nonparticipating QE (or a duplicate DROP target) has no entry. */
+	/* A duplicate DROP target is already hidden. */
 	if (entry == NULL)
 		return;
 
@@ -623,7 +658,7 @@ restore_position(TempResultEntry *entry, const TempResultState *saved)
 		TempResultTruncate(entry, saved->end);
 	if (hidden)
 	{
-		entry->binding->visible = entry;
+		set_visible(entry->binding, entry);
 		entry->dropped = false;
 	}
 	entry->nbatches = saved->nbatches;

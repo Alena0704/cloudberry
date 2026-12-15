@@ -21,12 +21,10 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_collation_d.h"
-#include "cdb/cdbvars.h"
 #include "fmgr.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_type.h"
-#include "utils/lsyscache.h"
 #include "utils/builtins.h"
 #include "utils/inval.h"
 #include "utils/syscache.h"
@@ -179,17 +177,11 @@ CataloglessRTEEntry(RangeTblEntry *rte)
 	return entry;
 }
 
-static TempResultEntry *
-resolve_relation(const RangeVar *rv)
-{
-	return Gp_role == GP_ROLE_EXECUTE ? NULL : TempResultResolve(rv);
-}
-
 /* Only the replacement belongs to us.  The raw statement may be cached. */
 static bool
 resolve_from(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
-	TempResultEntry *entry = resolve_relation(rv);
+	TempResultEntry *entry = TempResultResolve(rv);
 	RangeFunction *rf;
 	FuncCall   *func;
 	A_Const    *id,
