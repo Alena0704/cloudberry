@@ -17,6 +17,10 @@
 \pset format unaligned
 \pset tuples_only on
 SET optimizer = off;
+-- Disabled EXPLAIN must leave the session without a temporary schema.
+SET catalogless.enable = off;
+EXPLAIN CREATE TEMP TABLE cls_disabled WITH (catalogless) AS SELECT 1 AS i;
+SELECT pg_my_temp_schema() = 0;
 SET catalogless.enable = on;
 SET gp_enable_direct_dispatch = on;
 CREATE TEMP TABLE cls WITH (catalogless) AS
@@ -144,6 +148,13 @@ CREATE TEMP TABLE cls_new WITH (catalogless) AS SELECT 2 AS i DISTRIBUTED REPLIC
 SELECT * FROM cls_new;
 DROP TABLE cls_new;
 SET catalogless.enable = off;
+-- A collision cannot bypass the creation switch. Ordinary CTAS still skips.
+CREATE TEMP TABLE cls_heap USING heap AS SELECT 17 AS i DISTRIBUTED BY (i);
+CREATE TEMP TABLE IF NOT EXISTS cls_heap WITH (catalogless) AS SELECT 1/0 AS i;
+EXPLAIN CREATE TEMP TABLE IF NOT EXISTS cls WITH (catalogless) AS SELECT 1/0 AS i;
+CREATE TEMP TABLE IF NOT EXISTS cls_heap WITH (catalogless=false) AS SELECT 1/0 AS i;
+SELECT i FROM cls_heap;
+DROP TABLE cls_heap;
 SELECT count(*) FROM cls;
 SET catalogless.enable = on;
 BEGIN;

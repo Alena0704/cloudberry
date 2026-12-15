@@ -268,7 +268,7 @@ TempResultResolve(const RangeVar *rv)
 /*
  * Assign a new per-session virtual id (QD only).
  */
-static int32
+int32
 TempResultAssignId(void)
 {
 	if (tempResultIdCounter == PG_INT32_MAX)
@@ -297,8 +297,8 @@ TempResultPrepareAppend(TempResultEntry *entry)
 						errmsg("catalogless append sequence exhausted")));
 }
 
-int32
-TempResultPrepareCreate(void)
+void
+TempResultCheckCanCreate(void)
 {
 	if (!OidIsValid(get_extension_oid("catalogless", true)))
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -319,8 +319,6 @@ TempResultPrepareCreate(void)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("catalogless temp tables are disabled"),
 				 errhint("A superuser can enable them with catalogless.enable.")));
-
-	return TempResultAssignId();
 }
 
 /*
