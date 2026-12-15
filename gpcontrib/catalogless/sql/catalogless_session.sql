@@ -18,8 +18,14 @@
 \pset tuples_only on
 SET optimizer = off;
 SET catalogless.enable = on;
+SET gp_enable_direct_dispatch = on;
 CREATE TEMP TABLE cls WITH (catalogless) AS
 SELECT i FROM generate_series(1,3) i DISTRIBUTED BY (i);
+-- Both successful planning and a planner error must restore the session GUC.
+SHOW gp_enable_direct_dispatch;
+EXPLAIN SELECT 1 / 0 FROM cls;
+SHOW gp_enable_direct_dispatch;
+RESET gp_enable_direct_dispatch;
 PREPARE cls_read AS SELECT array_agg(i ORDER BY i) FROM cls;
 PREPARE cls_add(int) AS INSERT INTO cls VALUES ($1);
 EXECUTE cls_read;
