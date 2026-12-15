@@ -116,7 +116,7 @@ _PG_init(void)
 		ereport(ERROR, (errmsg("catalogless must be loaded through shared_preload_libraries"),
 						errhint("Add catalogless to shared_preload_libraries on the coordinator and every segment, then restart.")));
 	DefineCustomBoolVariable("catalogless.enable",
-							 "Enables creation of transaction-local catalogless temporary results.",
+							 "Enables creation of session-local catalogless temporary results.",
 							 NULL, &catalogless_enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	previous_object_access = object_access_hook;
 	object_access_hook = catalogless_object_access;

@@ -30,6 +30,7 @@
  */
 #include "postgres.h"
 
+#include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
@@ -74,6 +75,9 @@ static HTAB *tempResultNames = NULL;
 static HTAB *tempResultHash = NULL;
 static int32 tempResultIdCounter = 0;
 static bool tempResultXactCbRegistered = false;
+static bool have_changes = false;
+static int32 registry_session;
+static TransactionId prepared_xid = InvalidTransactionId;
 
 /* A reference lives as long as its executor, even before a remote scan opens. */
 typedef struct TempResultQueryRef
@@ -87,10 +91,7 @@ typedef struct TempResultUndo
 {
 	SubTransactionId subid;
 	int32		vid;
-	bool		existed;
-	int			nbatches;
-	int64		rowcount;
-	off_t		end;
+	TempResultState saved;
 } TempResultUndo;
 
 static List *tempResultUndo = NIL;
@@ -100,9 +101,8 @@ static void TempResultRemember(TempResultEntry *entry, bool existed);
 static TempResultEntry *TempResultFindId(int32 vid);
 
 static void TempResultXactCallback(XactEvent event, void *arg);
-static void TempResultReleaseEntry(TempResultEntry *entry);
+static void forget_entry(TempResultEntry *entry);
 static void TempResultExit(int code, Datum arg);
-void		TempResultCheckCanDrop(const TempResultEntry *entry);
 static void TempResultReleaseQueryRef(void *arg);
 
 void
@@ -144,7 +144,22 @@ TempResultEnsureHash(void)
 bool
 TempResultHasEntries(void)
 {
-	return tempResultHash != NULL && hash_get_num_entries(tempResultHash) > 0;
+	if (!tempResultHash || !hash_get_num_entries(tempResultHash))
+		return false;
+
+	/* Cloudberry resets the session and drops its temp schema on gang loss. */
+	if (Gp_role == GP_ROLE_DISPATCH && registry_session != gp_session_id)
+	{
+		HASH_SEQ_STATUS status;
+		TempResultEntry *entry;
+
+		hash_seq_init(&status, tempResultHash);
+		while ((entry = hash_seq_search(&status)) != NULL)
+			forget_entry(entry);
+		ResetPlanCache();
+		return false;
+	}
+	return true;
 }
 
 /*
@@ -183,7 +198,7 @@ TempResultCheckOwner(const TempResultEntry *entry)
 TempResultEntry *
 TempResultLookupId(const char *name, int32 vid)
 {
-	TempResultEntry *entry = TempResultFindId(vid);
+	TempResultEntry *entry = TempResultHasEntries() ? TempResultFindId(vid) : NULL;
 
 	if (entry == NULL || entry->dropped || strcmp(entry->name, name) != 0)
 		ereport(ERROR,
@@ -191,7 +206,8 @@ TempResultLookupId(const char *name, int32 vid)
 				 errmsg("catalogless temp table \"%s\" no longer exists", name),
 				 errdetail("The table was dropped or recreated after the statement was parsed.")));
 	TempResultCheckOwner(entry);
-	if (Gp_role != GP_ROLE_EXECUTE && entry->writing && entry->nbatches == 0)
+	if (Gp_role != GP_ROLE_EXECUTE && entry->writing && entry->nbatches == 0 &&
+		!entry->committed.existed)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("catalogless temp table \"%s\" is still being created", name)));
@@ -314,7 +330,7 @@ TempResultPrepareCreate(RangeVar *rv)
  */
 TempResultEntry *
 TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
-				   GpPolicy *policy)
+				   GpPolicy *policy, OnCommitAction oncommit)
 {
 	TempResultEntry *entry;
 	TempResultName *binding;
@@ -330,7 +346,7 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	if (hash_get_num_entries(tempResultHash) >= TEMPRESULT_MAX_ENTRIES)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("too many catalogless temp tables in this transaction"),
+				 errmsg("too many catalogless temp tables in this session"),
 				 errdetail("At most %d catalogless temp tables can exist at the same time.",
 						   TEMPRESULT_MAX_ENTRIES)));
 
@@ -383,6 +399,13 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	entry->vid = vid;
 	entry->tupdesc = tupdesc_copy;
 	entry->policy = policy_copy;
+	entry->oncommit = oncommit;
+	entry->committed = (TempResultState)
+	{
+		0
+	};
+	registry_session = gp_session_id;
+	have_changes = true;
 	entry->rowcount = 0;
 	entry->nbatches = 0;
 	entry->end = 0;
@@ -447,10 +470,9 @@ TempResultReleaseQueryRef(void *arg)
 	}
 }
 
-void
-TempResultCheckCanDrop(const TempResultEntry *entry)
+static void
+check_not_in_use(const TempResultEntry *entry)
 {
-	TempResultCheckOwner(entry);
 	if (entry->writing)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
@@ -460,6 +482,13 @@ TempResultCheckCanDrop(const TempResultEntry *entry)
 				(errcode(ERRCODE_OBJECT_IN_USE),
 				 errmsg("cannot DROP TABLE \"%s\" because it is being used by active queries in this session",
 						entry->name)));
+}
+
+void
+TempResultCheckCanDrop(const TempResultEntry *entry)
+{
+	TempResultCheckOwner(entry);
+	check_not_in_use(entry);
 }
 
 /*
@@ -501,8 +530,9 @@ TempResultExit(int code, Datum arg)
 }
 
 static void
-TempResultReleaseEntry(TempResultEntry *entry)
+forget_entry(TempResultEntry *entry)
 {
+	int32		vid = entry->vid;
 	TupleDesc	tupdesc = entry->tupdesc;
 	GpPolicy   *policy = entry->policy;
 
@@ -519,13 +549,46 @@ TempResultReleaseEntry(TempResultEntry *entry)
 			hash_search(tempResultNames, entry->name, HASH_REMOVE, NULL);
 		entry->binding = NULL;
 	}
-	entry->nbatches = 0;
-	entry->tupdesc = NULL;
-	entry->policy = NULL;
 	if (tupdesc)
 		FreeTupleDesc(tupdesc);
 	if (policy)
 		pfree(policy);
+	hash_search(tempResultHash, &vid, HASH_REMOVE, NULL);
+}
+
+/* A committed identity can be restored even by a top-level ROLLBACK. */
+static void
+hide_entry(TempResultEntry *entry)
+{
+	TempResultRemember(entry, true);
+	have_changes = true;
+	Assert(entry->binding->visible == entry);
+	entry->binding->visible = NULL;
+	entry->dropped = true;
+	if (GetCurrentTransactionNestLevel() == 1 && !entry->committed.existed)
+		forget_entry(entry);
+}
+
+/* DISCARD TEMP covers the whole session, including objects of SET ROLE. */
+void
+TempResultDiscard(void)
+{
+	HASH_SEQ_STATUS status;
+	TempResultEntry *entry;
+
+	if (!TempResultHasEntries())
+		return;
+	hash_seq_init(&status, tempResultHash);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		if (!entry->dropped)
+		{
+			check_not_in_use(entry);
+			hide_entry(entry);
+		}
+	}
+	if (Gp_role != GP_ROLE_EXECUTE)
+		ResetPlanCache();
 }
 
 /*
@@ -545,68 +608,121 @@ TempResultRemove(const char *name, int32 vid)
 	entry = TempResultLookupId(name, vid);
 	TempResultCheckCanDrop(entry);
 
-	TempResultRemember(entry, true);
-	Assert(entry->binding->visible == entry);
-	entry->binding->visible = NULL;
-	entry->dropped = true;
-	/* A top-level DROP cannot be undone and may release its files now. */
-	if (GetCurrentTransactionNestLevel() == 1)
-	{
-		TempResultReleaseEntry(entry);
-		hash_search(tempResultHash, &vid, HASH_REMOVE, NULL);
-	}
-
+	hide_entry(entry);
 	if (Gp_role != GP_ROLE_EXECUTE)
 		ResetPlanCache();
 }
 
-/*
- * End-of-transaction cleanup: drop all registered temp results and close
- * all reader stores.  Catalogless temp tables only live until
- * the end of the top-level transaction.
- *
- * This runs at PRE_COMMIT / PRE_PREPARE rather than at COMMIT: there an
- * error still aborts the transaction cleanly, while an error after the
- * commit record has been written would be a PANIC.  PRE_PREPARE covers the
- * QEs of a two-phase commit, where the backend leaves the transaction at
- * PREPARE time.
- */
+static TempResultState
+save_position(const TempResultEntry *entry, bool existed)
+{
+	TempResultState saved = {existed, entry->nbatches, entry->rowcount, entry->end};
+
+	return saved;
+}
+
+/* Return true if cached statements need to resolve the name again. */
+static bool
+restore_position(TempResultEntry *entry, const TempResultState *saved)
+{
+	bool		hidden = entry->dropped;
+
+	if (!saved->existed)
+	{
+		forget_entry(entry);
+		return true;
+	}
+	if (entry->writing || entry->nbatches != saved->nbatches)
+		TempResultTruncate(entry, saved->end);
+	if (hidden)
+	{
+		entry->binding->visible = entry;
+		entry->dropped = false;
+	}
+	entry->nbatches = saved->nbatches;
+	entry->rowcount = saved->rowcount;
+	entry->writing = false;
+	return hidden;
+}
+
 static void
-TempResultXactCallback(XactEvent event, void *arg)
+finish_changes(bool commit)
 {
 	HASH_SEQ_STATUS status;
 	TempResultEntry *entry;
-	bool		had_entries;
-
-	switch (event)
-	{
-		case XACT_EVENT_PRE_COMMIT:
-		case XACT_EVENT_PRE_PREPARE:
-		case XACT_EVENT_ABORT:
-			break;
-		default:
-			return;
-	}
-
-	TempResultCloseReaders();
+	bool		names_changed = false;
 
 	list_free_deep(tempResultUndo);
 	tempResultUndo = NIL;
-	had_entries = TempResultHasEntries();
-	if (had_entries)
+	if (!have_changes)
+		return;
+	hash_seq_init(&status, tempResultHash);
+	while ((entry = hash_seq_search(&status)) != NULL)
 	{
-		hash_seq_init(&status, tempResultHash);
-		while ((entry = (TempResultEntry *) hash_seq_search(&status)) != NULL)
+		if (!commit)
 		{
-			TempResultReleaseEntry(entry);
-			hash_search(tempResultHash, &entry->vid, HASH_REMOVE, NULL);
+			names_changed |= restore_position(entry, &entry->committed);
+			continue;
 		}
+		if (entry->dropped || entry->oncommit == ONCOMMIT_DROP)
+		{
+			names_changed |= !entry->dropped;
+			forget_entry(entry);
+			continue;
+		}
+		if (entry->oncommit == ONCOMMIT_DELETE_ROWS)
+		{
+			/* A scan of zero batches opens no file. Recreate it lazily. */
+			TempResultCloseWriter(entry);
+			entry->rowcount = 0;
+			entry->nbatches = 0;
+		}
+		entry->committed = save_position(entry, true);
+	}
+	have_changes = false;
+	if (names_changed && Gp_role != GP_ROLE_EXECUTE)
+		ResetPlanCache();
+}
 
-		Assert(hash_get_num_entries(tempResultNames) == 0);
+static void
+TempResultXactCallback(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_PRE_PREPARE:
+			if (have_changes && Gp_role != GP_ROLE_EXECUTE)
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("cannot prepare a transaction that changed catalogless temp tables")));
+			TempResultCloseReaders();
+			break;
+		case XACT_EVENT_PREPARE:
 
-		/* plans referring to the dropped tables must be re-analyzed */
-		if (Gp_role != GP_ROLE_EXECUTE)
-			ResetPlanCache();
+			/*
+			 * A writer QE receives a second command to finish its prepared
+			 * transaction. Both COMMIT PREPARED and ROLLBACK PREPARED commit
+			 * that command. Keep undo until the prepared XID has a decision.
+			 */
+			if (have_changes)
+				prepared_xid = GetTopTransactionIdIfAny();
+			break;
+		case XACT_EVENT_PRE_COMMIT:
+			TempResultCloseReaders();
+			if (TransactionIdIsValid(prepared_xid))
+			{
+				finish_changes(TransactionIdDidCommit(prepared_xid));
+				prepared_xid = InvalidTransactionId;
+			}
+			break;
+		case XACT_EVENT_COMMIT:
+			finish_changes(true);
+			break;
+		case XACT_EVENT_ABORT:
+			TempResultCloseReaders();
+			prepared_xid = InvalidTransactionId;
+			finish_changes(false);
+			break;
+		default:
+			break;
 	}
 }
 
@@ -632,11 +748,8 @@ TempResultRemember(TempResultEntry *entry, bool existed)
 	undo = palloc(sizeof(TempResultUndo));
 	undo->subid = subid;
 	undo->vid = entry->vid;
-	undo->existed = existed;
 	Assert(!entry->dropped);
-	undo->nbatches = entry->nbatches;
-	undo->rowcount = entry->rowcount;
-	undo->end = entry->end;
+	undo->saved = save_position(entry, existed);
 	tempResultUndo = lappend(tempResultUndo, undo);
 	MemoryContextSwitchTo(oldcxt);
 }
@@ -645,6 +758,7 @@ void
 TempResultBeginWrite(TempResultEntry *entry)
 {
 	TempResultRemember(entry, true);
+	have_changes = true;
 	entry->writing = true;
 }
 
@@ -667,7 +781,6 @@ TempResultSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 
 	if (event != SUBXACT_EVENT_ABORT_SUB && event != SUBXACT_EVENT_COMMIT_SUB)
 		return;
-
 
 	foreach(lc, tempResultUndo)
 	{
@@ -693,13 +806,9 @@ TempResultSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 			}
 			if (parentSubid == TopSubTransactionId)
 			{
-				/* No savepoint can restore a DROP committed to the top level. */
 				entry = TempResultFindId(undo->vid);
-				if (entry && entry->dropped)
-				{
-					TempResultReleaseEntry(entry);
-					hash_search(tempResultHash, &undo->vid, HASH_REMOVE, NULL);
-				}
+				if (entry && entry->dropped && !entry->committed.existed)
+					forget_entry(entry);
 			}
 			else if (!parent_saved)
 			{
@@ -708,29 +817,7 @@ TempResultSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 			}
 		}
 		else if ((entry = TempResultFindId(undo->vid)) != NULL)
-		{
-			if (!undo->existed)
-			{
-				TempResultReleaseEntry(entry);
-				hash_search(tempResultHash, &undo->vid, HASH_REMOVE, NULL);
-				names_changed = true;
-			}
-			else
-			{
-				if (entry->writing || entry->nbatches != undo->nbatches)
-					TempResultTruncate(entry, undo->end);
-				if (entry->dropped)
-				{
-					/* A DROP always hides a previously visible identity. */
-					entry->binding->visible = entry;
-					entry->dropped = false;
-					names_changed = true;
-				}
-				entry->nbatches = undo->nbatches;
-				entry->rowcount = undo->rowcount;
-				entry->writing = false;
-			}
-		}
+			names_changed |= restore_position(entry, &undo->saved);
 		tempResultUndo = foreach_delete_current(tempResultUndo, lc);
 		pfree(undo);
 	}
