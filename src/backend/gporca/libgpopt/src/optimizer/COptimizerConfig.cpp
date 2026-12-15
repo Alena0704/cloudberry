@@ -69,23 +69,6 @@ COptimizerConfig::~COptimizerConfig()
 	CRefCount::SafeRelease(m_plan_hint);
 	m_hint->Release();
 	m_window_oids->Release();
-	CRefCount::SafeRelease(m_distributed_tvfs);
-}
-
-BOOL
-COptimizerConfig::IsDistributedTVF(const gpmd::IMDId *mdid) const
-{
-	if (nullptr != m_distributed_tvfs)
-	{
-		for (ULONG i = 0; i < m_distributed_tvfs->Size(); i++)
-		{
-			if ((*m_distributed_tvfs)[i]->Equals(mdid))
-			{
-				return true;
-			}
-		}
-	}
-	return false;
 }
 
 //---------------------------------------------------------------------------
@@ -145,21 +128,6 @@ COptimizerConfig::Serialize(CMemoryPool *mp, CXMLSerializer *xml_serializer,
 	xml_serializer->OpenElement(
 		CDXLTokens::GetDXLTokenStr(EdxltokenNamespacePrefix),
 		CDXLTokens::GetDXLTokenStr(EdxltokenOptimizerConfig));
-	if (nullptr != m_distributed_tvfs)
-	{
-		CWStringDynamic ids(mp);
-		for (ULONG i = 0; i < m_distributed_tvfs->Size(); i++)
-		{
-			if (i > 0)
-			{
-				ids.Append(CDXLTokens::GetDXLTokenStr(EdxltokenComma));
-			}
-			ids.AppendFormat(GPOS_WSZ_LIT("%ls"),
-							 (*m_distributed_tvfs)[i]->GetBuffer());
-		}
-		xml_serializer->AddAttribute(
-			CDXLTokens::GetDXLTokenStr(EdxltokenDistributedTVFs), &ids);
-	}
 
 	xml_serializer->OpenElement(
 		CDXLTokens::GetDXLTokenStr(EdxltokenNamespacePrefix),

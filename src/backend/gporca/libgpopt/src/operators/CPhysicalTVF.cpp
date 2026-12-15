@@ -21,7 +21,6 @@
 #include "gpopt/base/COptCtxt.h"
 #include "gpopt/metadata/CName.h"
 #include "gpopt/operators/CExpressionHandle.h"
-#include "gpopt/optimizer/COptimizerConfig.h"
 
 using namespace gpopt;
 
@@ -280,14 +279,6 @@ CPhysicalTVF::PdsDerive(CMemoryPool *mp, CExpressionHandle &exprhdl) const
 			case IMDFunction::EfelAny:
 				break;
 		}
-	}
-
-	// A distributed provider owns different rows on each segment. Neither
-	// singleton nor universal execution preserves its result.
-	if (COptCtxt::PoctxtFromTLS()->GetOptimizerConfig()->IsDistributedTVF(
-			m_func_mdid))
-	{
-		return GPOS_NEW(mp) CDistributionSpecRandom();
 	}
 
 	if (exprhdl.NeedsSingletonExecution())

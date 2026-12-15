@@ -34,14 +34,6 @@ typedef struct OptimizerOptions
 {
 	bool create_vectorization_plan;
 	bool create_parallel_plan;
-
-	/*
-	 * Function OIDs supplied by planner hooks for this plan only. Every
-	 * FROM call of such a function must produce a disjoint stream on each
-	 * segment, with no outer references. The hook must arrange execution
-	 * with that distribution and prevent direct dispatch.
-	 */
-	struct List *distributed_tvfs;
 } OptimizerOptions;
 
 
