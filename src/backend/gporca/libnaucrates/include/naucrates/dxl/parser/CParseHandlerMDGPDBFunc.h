@@ -53,6 +53,7 @@ private:
 
 	// function stability
 	CMDFunctionGPDB::EFuncStbl m_func_stability;
+	IMDFunction::EFuncExecLocation m_exec_location{IMDFunction::EfelAny};
 
 	// function strictness (i.e. whether func returns NULL on NULL input)
 	BOOL m_is_strict;

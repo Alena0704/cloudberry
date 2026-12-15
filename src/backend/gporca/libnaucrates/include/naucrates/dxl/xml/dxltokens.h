@@ -643,6 +643,9 @@ enum Edxltoken
 
 	EdxltokenGPDBFunc,
 	EdxltokenGPDBFuncStability,
+	EdxltokenGPDBFuncExecLocation,
+	EdxltokenGPDBFuncCoordinator,
+	EdxltokenGPDBFuncAllSegments,
 	EdxltokenGPDBFuncStable,
 	EdxltokenGPDBFuncImmutable,
 	EdxltokenGPDBFuncVolatile,

@@ -56,6 +56,7 @@ private:
 
 	// function stability
 	EFuncStbl m_func_stability;
+	EFuncExecLocation m_exec_location;
 
 	// function strictness (i.e. whether func returns NULL on NULL input)
 	BOOL m_is_strict;
@@ -86,12 +87,19 @@ public:
 	CMDFunctionGPDB(CMemoryPool *mp, IMDId *mdid, CMDName *mdname,
 					IMDId *result_type_mdid, IMdIdArray *mdid_array,
 					BOOL ReturnsSet, EFuncStbl func_stability, BOOL is_strict,
-					BOOL is_ndv_preserving, BOOL is_allowed_for_PS);
+					BOOL is_ndv_preserving, BOOL is_allowed_for_PS,
+					EFuncExecLocation exec_location);
 
 	~CMDFunctionGPDB() override;
 
 	// accessors
 	const CWStringDynamic *GetStrRepr() override;
+
+	EFuncExecLocation
+	GetExecLocation() const override
+	{
+		return m_exec_location;
+	}
 
 	// function id
 	IMDId *MDId() const override;

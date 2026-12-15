@@ -3954,6 +3954,29 @@ CTranslatorQueryToDXL::TranslateTVFToDXL(const RangeTblEntry *rte,
 	CMDIdGPDB *mdid_func =
 		GPOS_NEW(m_mp) CMDIdGPDB(IMDId::EmdidGeneral, funcexpr->funcid);
 	const IMDFunction *pmdfunc = m_md_accessor->RetrieveFunc(mdid_func);
+	if (IMDFunction::EfelAny != pmdfunc->GetExecLocation())
+	{
+		// A parameterized scan may need to run where the outer tuple is.
+		// Keep the initial placement contract to independent calls.
+		ForEach(lc, funcexpr->args)
+		{
+			if (!IsA(lfirst(lc), Const))
+			{
+				GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
+						   GPOS_WSZ_LIT("EXECUTE ON with nonconstant arguments"));
+			}
+		}
+		if (rte->funcordinality)
+		{
+			GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
+					   GPOS_WSZ_LIT("EXECUTE ON with ordinality"));
+		}
+		if (IMDFunction::EfelAllSegments == pmdfunc->GetExecLocation())
+		{
+			// Allow Motions even when this is the only distributed input.
+			m_context->m_has_distributed_tables = true;
+		}
+	}
 	if (is_subquery_in_args &&
 		IMDFunction::EfsVolatile == pmdfunc->GetFuncStability())
 	{

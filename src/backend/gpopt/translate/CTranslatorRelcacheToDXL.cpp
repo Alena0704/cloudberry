@@ -1492,12 +1492,6 @@ CTranslatorRelcacheToDXL::LookupFuncProps(
 		}
 	}
 
-	if (gpdb::FuncExecLocation(func_oid) != PROEXECLOCATION_ANY)
-	{
-		GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
-				   GPOS_WSZ_LIT("unsupported exec location"));
-	}
-
 	*returns_set = gpdb::GetFuncRetset(func_oid);
 	*is_strict = gpdb::FuncStrict(func_oid);
 	*is_ndv_preserving = gpdb::IsFuncNDVPreserving(func_oid);
@@ -1573,10 +1567,29 @@ CTranslatorRelcacheToDXL::RetrieveFunc(CMemoryPool *mp, IMDId *mdid)
 	LookupFuncProps(func_oid, &stability, &is_strict, &is_ndv_preserving,
 					&returns_set, &is_allowed_for_PS);
 
+	// Only set-returning functions in FROM have a physical TVF operator
+	// that can enforce placement. Keep scalar and INITPLAN calls on the
+	// PostgreSQL path, including SRFs used in scalar expressions.
+	IMDFunction::EFuncExecLocation location = IMDFunction::EfelAny;
+	char exec_location = gpdb::FuncExecLocation(func_oid);
+	if (returns_set && PROEXECLOCATION_ALL_SEGMENTS == exec_location)
+	{
+		location = IMDFunction::EfelAllSegments;
+	}
+	else if (returns_set && PROEXECLOCATION_COORDINATOR == exec_location)
+	{
+		location = IMDFunction::EfelCoordinator;
+	}
+	else if (PROEXECLOCATION_ANY != exec_location)
+	{
+		GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
+				   GPOS_WSZ_LIT("unsupported exec location"));
+	}
+
 	mdid->AddRef();
 	CMDFunctionGPDB *md_func = GPOS_NEW(mp) CMDFunctionGPDB(
 		mp, mdid, mdname, result_type_mdid, arg_type_mdids, returns_set,
-		stability, is_strict, is_ndv_preserving, is_allowed_for_PS);
+		stability, is_strict, is_ndv_preserving, is_allowed_for_PS, location);
 
 	return md_func;
 }

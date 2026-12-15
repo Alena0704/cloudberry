@@ -33,7 +33,8 @@ CMDFunctionGPDB::CMDFunctionGPDB(CMemoryPool *mp, IMDId *mdid, CMDName *mdname,
 								 IMDId *result_type_mdid,
 								 IMdIdArray *mdid_array, BOOL ReturnsSet,
 								 EFuncStbl func_stability, BOOL is_strict,
-								 BOOL is_ndv_preserving, BOOL is_allowed_for_PS)
+								 BOOL is_ndv_preserving, BOOL is_allowed_for_PS,
+								 EFuncExecLocation exec_location)
 	: m_mp(mp),
 	  m_mdid(mdid),
 	  m_mdname(mdname),
@@ -41,6 +42,7 @@ CMDFunctionGPDB::CMDFunctionGPDB(CMemoryPool *mp, IMDId *mdid, CMDName *mdname,
 	  m_mdid_types_array(mdid_array),
 	  m_returns_set(ReturnsSet),
 	  m_func_stability(func_stability),
+	  m_exec_location(exec_location),
 	  m_is_strict(is_strict),
 	  m_is_ndv_preserving(is_ndv_preserving),
 	  m_is_allowed_for_PS(is_allowed_for_PS)
@@ -229,6 +231,14 @@ CMDFunctionGPDB::Serialize(CXMLSerializer *xml_serializer) const
 	xml_serializer->AddAttribute(
 		CDXLTokens::GetDXLTokenStr(EdxltokenGPDBFuncStability),
 		GetFuncStabilityStr());
+	if (EfelAny != m_exec_location)
+	{
+		xml_serializer->AddAttribute(
+			CDXLTokens::GetDXLTokenStr(EdxltokenGPDBFuncExecLocation),
+			CDXLTokens::GetDXLTokenStr(EfelCoordinator == m_exec_location
+										   ? EdxltokenGPDBFuncCoordinator
+										   : EdxltokenGPDBFuncAllSegments));
+	}
 	xml_serializer->AddAttribute(
 		CDXLTokens::GetDXLTokenStr(EdxltokenGPDBFuncStrict), m_is_strict);
 	xml_serializer->AddAttribute(

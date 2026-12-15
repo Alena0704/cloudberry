@@ -1784,6 +1784,11 @@ CTranslatorDXLToPlStmt::TranslateDXLTvf(
 
 	if (dxlop->FuncMdId()->IsValid())
 	{
+		if (IMDFunction::EfelAllSegments ==
+			m_md_accessor->RetrieveFunc(dxlop->FuncMdId())->GetExecLocation())
+		{
+			m_has_segment_tvf = true;
+		}
 		target_list = gpdb::ProcessRecordFuncTargetList(CMDIdGPDB::CastMdid(dxlop->FuncMdId())->Oid(), target_list);
 	}
 	plan->targetlist = target_list;
@@ -5570,7 +5575,7 @@ CTranslatorDXLToPlStmt::TranslateDXLDirectDispatchInfo(
 	CDXLDirectDispatchInfo *dxl_direct_dispatch_info,
 	RangeTblEntry *pRTEHashFuncCal)
 {
-	if (!optimizer_enable_direct_dispatch ||
+	if (m_has_segment_tvf || !optimizer_enable_direct_dispatch ||
 		nullptr == dxl_direct_dispatch_info)
 	{
 		return NIL;

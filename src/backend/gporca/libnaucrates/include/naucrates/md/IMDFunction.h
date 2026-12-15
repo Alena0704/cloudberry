@@ -43,6 +43,16 @@ public:
 		EfsSentinel
 	};
 
+	// Execution location of a table function.
+	enum EFuncExecLocation
+	{
+		EfelAny,
+		EfelCoordinator,
+		EfelAllSegments
+	};
+
+	virtual EFuncExecLocation GetExecLocation() const = 0;
+
 	// object type
 	Emdtype
 	MDType() const override

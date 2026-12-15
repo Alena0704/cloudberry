@@ -268,6 +268,20 @@ CPhysicalTVF::PosDerive(CMemoryPool *mp,
 CDistributionSpec *
 CPhysicalTVF::PdsDerive(CMemoryPool *mp, CExpressionHandle &exprhdl) const
 {
+	if (nullptr != m_pmdfunc)
+	{
+		switch (m_pmdfunc->GetExecLocation())
+		{
+			case IMDFunction::EfelAllSegments:
+				return GPOS_NEW(mp) CDistributionSpecRandom();
+			case IMDFunction::EfelCoordinator:
+				return GPOS_NEW(mp)
+					CDistributionSpecSingleton(CDistributionSpecSingleton::EstMaster);
+			case IMDFunction::EfelAny:
+				break;
+		}
+	}
+
 	// A distributed provider owns different rows on each segment. Neither
 	// singleton nor universal execution preserves its result.
 	if (COptCtxt::PoctxtFromTLS()->GetOptimizerConfig()->IsDistributedTVF(
