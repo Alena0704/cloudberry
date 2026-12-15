@@ -23,9 +23,25 @@
  * environment is never dispatched. Its ENR_CUSTOM entries supply TupleDescs
  * and require a scan path from the provider's set_rel_pathlist_hook.
  *
- * resolve is called only on a name match. Return a stable plan identifier
- * (copied into the RTE), NULL to continue lookup, or ERROR to deny access.
- * CMD_UNKNOWN checks modification targets other than INSERT.
+ * resolve runs on a name match, including lookups for missing-FROM hints.
+ * Return a stable plan identifier (copied into the RTE), NULL to continue
+ * lookup, or ERROR to deny access.
+ * CMD_UNKNOWN checks modification targets other than INSERT. A provider
+ * that loses its environment during resolve must return NULL without using
+ * the old ENR. The name of a registered ENR must remain stable.
+ *
+ * transformInsert is optional. It handles append-only writes to a resolved
+ * ENR and returns the fully analyzed Query in place of normal INSERT
+ * analysis. It must check permissions, coerce the input and reject clauses
+ * it cannot implement. Without it the ENR is read-only. Other modifying
+ * statements cannot target provider ENRs.
+ *
+ * The provider must reject references in persistent definitions, including
+ * views, rules, SQL function bodies and materialized views. The backend can
+ * otherwise store an RTE_NAMEDTUPLESTORE with a session-specific plan name.
+ * There is no catalog dependency for this binding. Call ResetPlanCache()
+ * when creating, hiding, replacing or restoring bindings so cached queries
+ * resolve names again. Validate the identity again at execution time.
  */
 typedef struct ParseQueryEnv
 {
