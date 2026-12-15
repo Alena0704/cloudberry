@@ -27,8 +27,10 @@
 #include "cdb/memquota.h"
 #include "commands/createas.h"
 #include "commands/defrem.h"
+#include "commands/explain.h"
 #include "commands/extension.h"
 #include "commands/prepare.h"
+#include "executor/executor.h"
 #include "parser/parse_type.h"
 #include "utils/lsyscache.h"
 #include "fmgr.h"
@@ -382,6 +384,63 @@ skip_ctas(CreateTableAsStmt *ctas, bool catalogless)
 		(catalogless && CreateTableAsRelExists(ctas));
 }
 
+/*
+ * ExplainOneUtility cannot see a catalogless target and would plan the
+ * source.  Its ExplainDummyGroup is private, so supply just the skipped
+ * CTAS marker and let core handle the document and result column type.
+ */
+static void
+explain_skipped_ctas(ExplainStmt *stmt, DestReceiver *dest)
+{
+	ExplainState *es = NewExplainState();
+	TupOutputState *out;
+	const char *marker = NULL;
+	ListCell   *lc;
+
+	foreach(lc, stmt->options)
+	{
+		DefElem    *opt = lfirst_node(DefElem, lc);
+		char	   *format;
+
+		if (strcmp(opt->defname, "format") != 0)
+			continue;
+		format = defGetString(opt);
+		if (strcmp(format, "text") == 0)
+			marker = NULL;
+		else if (strcmp(format, "json") == 0)
+		{
+			es->format = EXPLAIN_FORMAT_JSON;
+			marker = "\n  \"CREATE TABLE AS\"";
+		}
+		else if (strcmp(format, "xml") == 0)
+		{
+			es->format = EXPLAIN_FORMAT_XML;
+			marker = "  <CREATE-TABLE-AS />\n";
+		}
+		else if (strcmp(format, "yaml") == 0)
+		{
+			es->format = EXPLAIN_FORMAT_YAML;
+			marker = "- \"CREATE TABLE AS\"";
+		}
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("unrecognized value for EXPLAIN option \"%s\": \"%s\"",
+							opt->defname, format)));
+	}
+
+	out = begin_tup_output_tupdesc(dest, ExplainResultDesc(stmt), &TTSOpsVirtual);
+	if (marker)
+	{
+		ExplainBeginOutput(es);
+		appendStringInfoString(es->str, marker);
+		ExplainEndOutput(es);
+		do_text_output_oneline(out, es->str->data);
+	}
+	end_tup_output(out);
+	pfree(es->str->data);
+}
+
 /* Some utility commands carry lists of names instead of RangeVars. */
 static void
 check_object(ObjectType type, Node *object)
@@ -712,7 +771,11 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 			bool		catalogless = !append && catalogless_option(ctas);
 
 			if (!append && skip_ctas(ctas, catalogless))
+			{
+				if (ctas->objtype == OBJECT_TABLE)
+					explain_skipped_ctas(explain, dest);
 				return;
+			}
 			if (append || catalogless)
 				source = castNode(Query, ctas->query);
 			else
