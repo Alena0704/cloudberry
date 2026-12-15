@@ -414,6 +414,23 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
 	return q;
 }
 
+/* Let setTargetTable enforce the existing restriction on ENR targets. */
+static Query *
+transformRelationTarget(ParseState *pstate, Node *stmt, RangeVar *target,
+						CmdType command)
+{
+	Node	   *replacement;
+
+	if (!parse_relation_hook ||
+		(!target->schemaname && scanNameSpaceForENR(pstate, target->relname)))
+		return NULL;
+
+	replacement = parse_relation_hook(pstate, target, command, stmt);
+	if (replacement && !IsA(replacement, Query))
+		elog(ERROR, "parse_relation_hook did not return a Query for a target");
+	return (Query *) replacement;
+}
+
 /*
  * transformStmt -
  *	  recursively transform a Parse tree into a Query tree.
@@ -454,19 +471,35 @@ transformStmt(ParseState *pstate, Node *parseTree)
 			 * Optimizable statements
 			 */
 		case T_InsertStmt:
-			result = transformInsertStmt(pstate, (InsertStmt *) parseTree);
+			result = transformRelationTarget(pstate, parseTree,
+											 ((InsertStmt *) parseTree)->relation,
+											 CMD_INSERT);
+			if (!result)
+				result = transformInsertStmt(pstate, (InsertStmt *) parseTree);
 			break;
 
 		case T_DeleteStmt:
-			result = transformDeleteStmt(pstate, (DeleteStmt *) parseTree);
+			result = transformRelationTarget(pstate, parseTree,
+											 ((DeleteStmt *) parseTree)->relation,
+											 CMD_DELETE);
+			if (!result)
+				result = transformDeleteStmt(pstate, (DeleteStmt *) parseTree);
 			break;
 
 		case T_UpdateStmt:
-			result = transformUpdateStmt(pstate, (UpdateStmt *) parseTree);
+			result = transformRelationTarget(pstate, parseTree,
+											 ((UpdateStmt *) parseTree)->relation,
+											 CMD_UPDATE);
+			if (!result)
+				result = transformUpdateStmt(pstate, (UpdateStmt *) parseTree);
 			break;
 
 		case T_MergeStmt:
-			result = transformMergeStmt(pstate, (MergeStmt *) parseTree);
+			result = transformRelationTarget(pstate, parseTree,
+											 ((MergeStmt *) parseTree)->relation,
+											 CMD_MERGE);
+			if (!result)
+				result = transformMergeStmt(pstate, (MergeStmt *) parseTree);
 			break;
 
 		case T_SelectStmt:

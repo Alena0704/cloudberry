@@ -16,6 +16,23 @@
 
 #include "parser/parse_node.h"
 
+/*
+ * Resolve a relation before catalog lookup.  Do not modify rv or stmt.
+ * Return NULL to continue normal analysis, or raise ERROR to reject it.
+ *
+ * For FROM (CMD_SELECT, stmt == NULL), CTEs and ENRs have precedence.
+ * Return a new raw FROM item, e.g. a RangeFunction.  Its relation
+ * references go through this hook too, so avoid recursive substitutions.
+ *
+ * For an INSERT, UPDATE, DELETE or MERGE target, stmt is the raw statement.
+ * ENRs still take precedence.  Return an analyzed Query for the entire
+ * statement, including its source, or decline as above.
+ */
+typedef Node *(*parse_relation_hook_type) (ParseState *pstate,
+										   const RangeVar *rv,
+										   CmdType command, Node *stmt);
+extern PGDLLIMPORT parse_relation_hook_type parse_relation_hook;
+
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
 	"specified number of columns in WITH query \"%s\" must not " \
 	"exceed the number of available columns"

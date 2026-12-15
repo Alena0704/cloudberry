@@ -60,6 +60,8 @@
 #include "utils/regproc.h"
 #include "utils/syscache.h"
 
+parse_relation_hook_type parse_relation_hook = NULL;
+
 static int	extractRemainingColumns(ParseState *pstate,
 									ParseNamespaceColumn *src_nscolumns,
 									List *src_colnames,
@@ -1283,6 +1285,18 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 
 		/* Check if it's a CTE or tuplestore reference */
 		nsitem = getNSItemForSpecialRelationTypes(pstate, rv);
+
+		if (!nsitem && parse_relation_hook)
+		{
+			Node	   *replacement = parse_relation_hook(pstate, rv, CMD_SELECT, NULL);
+
+			if (replacement)
+			{
+				if (replacement == n || IsA(replacement, Query))
+					elog(ERROR, "parse_relation_hook returned an invalid FROM item");
+				return transformFromClauseItem(pstate, replacement, top_nsitem, namespace);
+			}
+		}
 
 		/* if not found above, must be a table reference */
 		if (!nsitem)
