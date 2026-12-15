@@ -30,6 +30,7 @@
 #include "optimizer/planmain.h"
 #include "optimizer/restrictinfo.h"
 #include "parser/parsetree.h"
+#include "port/pg_bitutils.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 
@@ -39,7 +40,9 @@ typedef struct CataloglessState
 	CustomScanState css;
 	TempResultStream *store;
 	TempResultEntry *entry;
-	TupleTableSlot *row_slot;
+	TupleDesc	row_desc;
+	char	   *row;
+	Size		row_capacity;
 	int			batch;
 	bool		finished;
 } CataloglessState;
@@ -123,14 +126,62 @@ read_begin(CustomScanState *css, EState *estate, int eflags)
 
 		for (i = 1; i <= row_desc->natts; i++)
 			TupleDescCopyEntry(row_desc, i, scan_desc, i);
-		state->row_slot = ExecInitExtraTupleSlot(estate, BlessTupleDesc(row_desc),
-												 &TTSOpsMinimalTuple);
+		state->row_desc = BlessTupleDesc(row_desc);
 	}
 	if (Gp_role != GP_ROLE_EXECUTE)
 		TempResultLookupId(strVal(linitial(plan->custom_private)), intVal(lsecond(plan->custom_private)));
 	callback->func = read_cleanup;
 	callback->arg = css;
 	MemoryContextRegisterResetCallback(estate->es_query_cxt, callback);
+}
+
+/*
+ * The scan slot borrows this aligned storage until the next call. Keep it
+ * outside the per-tuple context. Nothing needs copying when the row grows.
+ */
+static inline char *
+row_buffer(CataloglessState *state, Size size)
+{
+	if (unlikely(size > state->row_capacity))
+	{
+		MemoryContext context = state->css.ss.ps.state->es_query_cxt;
+
+		if (!AllocSizeIsValid(size))
+			elog(ERROR, "invalid catalogless row size %zu", size);
+		if (state->row)
+			pfree(state->row);
+		state->row_capacity = Min(pg_nextpower2_size_t(size), MaxAllocSize);
+		state->row = MemoryContextAlloc(context, state->row_capacity);
+	}
+	return state->row;
+}
+
+/*
+ * Whole-row references need a composite Datum as the last virtual column.
+ * The file contains the shared suffix of a minimal and a heap tuple. Read
+ * it directly behind a Datum header and deform into the output slot.
+ */
+static TupleTableSlot *
+read_whole_row(CataloglessState *state, TupleTableSlot *slot, uint32 len)
+{
+	TupleDesc	desc = state->row_desc;
+	HeapTupleData tuple = {0};
+	HeapTupleHeader header;
+	Size		offset = offsetof(HeapTupleHeaderData, t_infomask2);
+
+	tuple.t_len = len + MINIMAL_TUPLE_OFFSET;
+	header = (HeapTupleHeader) row_buffer(state, tuple.t_len);
+	tuple.t_data = header;
+	memset(header, 0, offset);
+	HeapTupleHeaderSetDatumLength(header, tuple.t_len);
+	HeapTupleHeaderSetTypeId(header, desc->tdtypeid);
+	HeapTupleHeaderSetTypMod(header, desc->tdtypmod);
+	TempResultRead(state->store, (char *) header + offset, tuple.t_len - offset);
+	Assert(!HeapTupleHasExternal(&tuple));
+	heap_deform_tuple(&tuple, desc, slot->tts_values, slot->tts_isnull);
+	slot->tts_values[desc->natts] = PointerGetDatum(header);
+	slot->tts_isnull[desc->natts] = false;
+	return ExecStoreVirtualTuple(slot);
 }
 
 static TupleTableSlot *
@@ -141,9 +192,9 @@ read_next(ScanState *ss)
 	int			vid = intVal(lsecond(plan->custom_private));
 	int			nbatches = intVal(lthird(plan->custom_private));
 	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
-	TupleTableSlot *input = state->row_slot ? state->row_slot : slot;
 
 	Assert(ScanDirectionIsForward(ss->ps.state->es_direction));
+	ExecClearTuple(slot);
 	while (state->batch < nbatches)
 	{
 		uint32		len;
@@ -164,31 +215,17 @@ read_next(ScanState *ss)
 
 			if (len < SizeofMinimalTupleHeader || !AllocSizeIsValid(len))
 				elog(ERROR, "invalid catalogless tuple length %u", len);
-			tuple = palloc(len);
+			if (state->row_desc)
+				return read_whole_row(state, slot, len);
+			tuple = (MinimalTuple) row_buffer(state, len);
 			tuple->t_len = len;
 			TempResultRead(state->store, (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET,
 						   len - MINIMAL_TUPLE_DATA_OFFSET);
-			ExecStoreMinimalTuple(tuple, input, true);
-			if (state->row_slot)
-			{
-				int			natts = input->tts_tupleDescriptor->natts;
-				MemoryContext oldcontext;
-
-				ExecClearTuple(slot);
-				slot_getallattrs(input);
-				memcpy(slot->tts_values, input->tts_values, natts * sizeof(Datum));
-				memcpy(slot->tts_isnull, input->tts_isnull, natts * sizeof(bool));
-				oldcontext = MemoryContextSwitchTo(ss->ps.ps_ExprContext->ecxt_per_tuple_memory);
-				slot->tts_values[natts] = ExecFetchSlotHeapTupleDatum(input);
-				MemoryContextSwitchTo(oldcontext);
-				slot->tts_isnull[natts] = false;
-				ExecStoreVirtualTuple(slot);
-			}
-			return slot;
+			return ExecStoreMinimalTuple(tuple, slot, false);
 		}
 		state->batch++;
 	}
-	return ExecClearTuple(slot);
+	return slot;
 }
 
 static bool
