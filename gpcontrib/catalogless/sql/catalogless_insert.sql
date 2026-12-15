@@ -230,7 +230,7 @@ SELECT count(*) = 2 AS insert_is_dml FROM ci_event;
 ROLLBACK;
 RESET optimizer;
 
--- CTAS and INSERT must fall back even when the source has no catalogless RTE.
+-- Replicated targets need the PostgreSQL path even for a plain source.
 -- Keep this test usable in builds configured without ORCA.
 DO $$
 BEGIN

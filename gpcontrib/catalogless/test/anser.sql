@@ -54,6 +54,7 @@ DECLARE
   plan text := '';
   matched bigint;
   small bigint;
+  use_orca boolean;
 BEGIN
   FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || source LOOP
     plan := plan || line || E'\n';
@@ -76,7 +77,7 @@ BEGIN
   EXECUTE 'CREATE TEMP TABLE cl_saved WITH (catalogless) AS ' || source ||
           ' DISTRIBUTED BY (id)';
   EXECUTE 'INSERT INTO cl_saved ' || source;
-  SELECT count(s.matched) INTO matched FROM cl_saved s;
+  EXECUTE 'SELECT count(matched) FROM cl_saved' INTO matched;
   IF matched <> 32000 THEN
     RAISE EXCEPTION 'wrong match count after CTAS and INSERT (%)', matched;
   END IF;
