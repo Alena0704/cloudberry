@@ -69,6 +69,31 @@ BEGIN
     RAISE EXCEPTION 'whole-row outer join differs: % / %', virtual_rows, heap_rows;
   END IF;
 END $$;
+-- Exercise borrowed slots with NULLs, odd lengths and a row larger than 1 MiB.
+CREATE TEMP TABLE ce_sizes WITH (catalogless) AS
+SELECT i, CASE WHEN i = 2 THEN NULL
+               WHEN i = 3 THEN repeat('x', 1048581)
+               ELSE repeat('y', i) END AS v, i::bigint AS n
+FROM generate_series(1, 5) i DISTRIBUTED REPLICATED;
+DO $$
+DECLARE
+  seen int := 0;
+  rec record;
+  expected text;
+BEGIN
+  FOR rec IN SELECT s.i, s.v, s.n, row_to_json(s) AS obj FROM ce_sizes s LOOP
+    expected := CASE WHEN rec.i = 2 THEN NULL
+                     WHEN rec.i = 3 THEN repeat('x', 1048581)
+                     ELSE repeat('y', rec.i) END;
+    IF rec.v IS DISTINCT FROM expected OR rec.n IS DISTINCT FROM rec.i
+       OR rec.obj->>'v' IS DISTINCT FROM expected THEN
+      RAISE EXCEPTION 'corrupt catalogless row %', rec.i;
+    END IF;
+    seen := seen + 1;
+  END LOOP;
+  IF seen <> 5 THEN RAISE EXCEPTION 'wrong row count %', seen; END IF;
+END $$;
+DROP TABLE ce_sizes;
 PREPARE ce_append(int) AS INSERT INTO ce VALUES ($1, 'prepared');
 DO $$
 DECLARE
