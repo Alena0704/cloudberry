@@ -17,11 +17,138 @@
 
 #include "postgres.h"
 #include "catalogless.h"
+#include "cdb/cdbplan.h"
+#include "cdb/cdbutil.h"
 #include "cdb/cdbvars.h"
 #include "optimizer/walkers.h"
+#include "parser/parsetree.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 
-bool		catalogless_force_planner = false;
+bool		catalogless_planning_write = false;
+
+/*
+ * ORCA's CTAS writer uses all segments. A distributed function scan must
+ * likewise emit each row exactly once across the full set of segments.
+ */
+static bool
+distributed_policy(GpPolicy *policy)
+{
+	return GpPolicyIsPartitioned(policy) &&
+		policy->numsegments == getgpsegmentCount();
+}
+
+typedef struct OrcaInputs
+{
+	List	   *entries;
+	int			calls;
+} OrcaInputs;
+
+/*
+ * Check the original column definitions before translation to DXL loses
+ * typmods and collations. The per-function override is safe only when every
+ * marker call belongs to a validated RTE with constant arguments.
+ */
+static bool
+unsupported_input(Node *node, void *arg)
+{
+	OrcaInputs *inputs = arg;
+
+	if (!node)
+		return false;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, unsupported_input, arg,
+								 QTW_EXAMINE_RTES_BEFORE);
+	if (IsA(node, RangeTblEntry))
+	{
+		TempResultEntry *entry = CataloglessRTEEntry((RangeTblEntry *) node);
+
+		if (entry)
+		{
+			if (!distributed_policy(entry->policy))
+				return true;
+			inputs->entries = lappend(inputs->entries, entry);
+		}
+		return false;
+	}
+	if (IsA(node, FuncExpr) && ((FuncExpr *) node)->funcid == CataloglessScanFunction())
+		inputs->calls++;
+	return expression_tree_walker(node, unsupported_input, arg);
+}
+
+typedef struct OrcaPlan
+{
+	plan_tree_base_prefix base;
+	List	   *entries;
+} OrcaPlan;
+
+/*
+ * The translator can fold projections (including CTAS expressions) into
+ * the scan. Use the same slot references that setrefs builds for a CustomPath.
+ */
+static Node *
+scan_expression(Node *node, void *arg)
+{
+	CustomScan *scan = arg;
+
+	if (!node)
+		return NULL;
+	if (IsA(node, Var))
+	{
+		Var		   *var = copyObject((Var *) node);
+		TargetEntry *column;
+		Var		   *source;
+
+		if (var->varattno <= 0 || var->varattno > list_length(scan->custom_scan_tlist))
+			elog(ERROR, "invalid column number in catalogless function scan");
+		column = list_nth_node(TargetEntry, scan->custom_scan_tlist, var->varattno - 1);
+		source = castNode(Var, column->expr);
+		if (var->varno != source->varno || var->vartype != source->vartype)
+			elog(ERROR, "unexpected column in catalogless function scan");
+		var->varno = INDEX_VAR;
+		return (Node *) var;
+	}
+	return expression_tree_mutator(node, scan_expression, arg);
+}
+
+/*
+ * ORCA has already chosen the join order and Motions. Retain its Plan
+ * fields and replace just the marker leaf, including in CTEs and subplans.
+ */
+static Node *
+replace_marker(Node *node, void *arg)
+{
+	OrcaPlan   *context = arg;
+
+	if (!node)
+		return NULL;
+	if (IsA(node, FunctionScan))
+	{
+		FunctionScan *func = (FunctionScan *) node;
+		PlannedStmt *stmt = (PlannedStmt *) context->base.node;
+		Index		rti = func->scan.scanrelid;
+		RangeTblEntry *rte = rt_fetch(rti, stmt->rtable);
+		TempResultEntry *entry = CataloglessLookupMarker(rte);
+
+		if (entry)
+		{
+			CustomScan *scan;
+
+			if (!list_member_ptr(context->entries, entry))
+				elog(ERROR, "unexpected catalogless scan in ORCA plan");
+			scan = CataloglessMakeReader(entry, rti, NULL);
+			scan->scan.plan = func->scan.plan;
+			NodeSetTag(scan, T_CustomScan);
+
+			scan->scan.plan.targetlist =
+				(List *) scan_expression((Node *) func->scan.plan.targetlist, scan);
+			scan->scan.plan.qual =
+				(List *) scan_expression((Node *) func->scan.plan.qual, scan);
+			return (Node *) scan;
+		}
+	}
+	return plan_tree_mutator(node, replace_marker, arg, false);
+}
 
 PlannedStmt *
 CataloglessPlanner(Query *query, const char *text, int options,
@@ -32,28 +159,55 @@ CataloglessPlanner(Query *query, const char *text, int options,
 	PlannedStmt *result;
 	bool		saved_optimizer = optimizer;
 	bool		saved_direct_dispatch = gp_enable_direct_dispatch;
+	bool		saved_orca_dispatch = optimizer_enable_direct_dispatch;
+	OptimizerOptions opts;
+	OrcaInputs	inputs = {0};
+	bool		use_orca;
 
-	if (!catalogless_force_planner &&
+	if (!catalogless_planning_write &&
 		!(TempResultHasEntries() && CataloglessHasQuery(query)))
 		return next_planner(query, text, options, params, optimizerOptions);
 
+	opts = *optimizerOptions;
+	use_orca = optimizer && Gp_role == GP_ROLE_DISPATCH &&
+		(!query->intoPolicy || distributed_policy(query->intoPolicy)) &&
+		!unsupported_input((Node *) query, &inputs) &&
+		inputs.calls == list_length(inputs.entries);
+	if (use_orca && inputs.entries)
+		opts.distributed_tvfs = list_append_unique_oid(list_copy(opts.distributed_tvfs),
+													   CataloglessScanFunction());
+
 	/*
-	 * Virtual scans and writes need all segments.  Disable direct dispatch
-	 * before planning.  Other hooks may size runtime filters from a slice's
+	 * Virtual scans and writes need all segments. Disable direct dispatch
+	 * before planning. Other hooks may size runtime filters from a slice's
 	 * dispatch set, so widening it afterwards can lose matches.
 	 */
 	PG_TRY();
 	{
-		optimizer = false;
+		optimizer = use_orca;
 		gp_enable_direct_dispatch = false;
-		result = next_planner(query, text, options, params, optimizerOptions);
+		optimizer_enable_direct_dispatch = false;
+		result = next_planner(query, text, options, params, &opts);
 	}
 	PG_FINALLY();
 	{
 		optimizer = saved_optimizer;
 		gp_enable_direct_dispatch = saved_direct_dispatch;
+		optimizer_enable_direct_dispatch = saved_orca_dispatch;
 	}
 	PG_END_TRY();
+
+	if (result->planGen == PLANGEN_OPTIMIZER && inputs.entries)
+	{
+		OrcaPlan	context;
+		ListCell   *lc;
+
+		exec_init_plan_tree_base(&context.base, result);
+		context.entries = inputs.entries;
+		result->planTree = (Plan *) replace_marker((Node *) result->planTree, &context);
+		foreach(lc, result->subplans)
+			lfirst(lc) = replace_marker(lfirst(lc), &context);
+	}
 	return result;
 }
 

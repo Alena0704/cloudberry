@@ -139,21 +139,30 @@ CataloglessIsRTE(RangeTblEntry *rte, int32 *vid)
 }
 
 TempResultEntry *
-CataloglessRTEEntry(RangeTblEntry *rte)
+CataloglessLookupMarker(RangeTblEntry *rte)
 {
 	int32		vid;
 	FuncExpr   *func;
 	RangeTblFunction *rtfunc;
-	TempResultEntry *entry;
-	int			i;
 
 	if (!CataloglessIsRTE(rte, &vid))
 		return NULL;
 	/* The original name is separate from the user-supplied SQL alias. */
 	rtfunc = linitial_node(RangeTblFunction, rte->functions);
 	func = castNode(FuncExpr, rtfunc->funcexpr);
-	entry = TempResultLookupId(TextDatumGetCString(lsecond_node(Const, func->args)->constvalue), vid);
+	return TempResultLookupId(TextDatumGetCString(lsecond_node(Const, func->args)->constvalue), vid);
+}
 
+TempResultEntry *
+CataloglessRTEEntry(RangeTblEntry *rte)
+{
+	TempResultEntry *entry = CataloglessLookupMarker(rte);
+	RangeTblFunction *rtfunc;
+	int			i;
+
+	if (!entry)
+		return NULL;
+	rtfunc = linitial_node(RangeTblFunction, rte->functions);
 	/*
 	 * A caller can name the SQL marker function directly: reject false
 	 * rowtypes.

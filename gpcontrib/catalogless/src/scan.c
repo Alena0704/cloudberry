@@ -270,31 +270,14 @@ read_rescan(CustomScanState *css)
 	ExecScanReScan(&css->ss);
 }
 
-static Plan *
-read_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
-		  List *tlist, List *clauses, List *children)
+CustomScan *
+CataloglessMakeReader(TempResultEntry *entry, Index rti, Var *whole_row)
 {
-	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
-	TempResultEntry *entry = CataloglessRTEEntry(rte);
 	CustomScan *scan = makeNode(CustomScan);
-	List	   *quals = extract_actual_clauses(clauses, false);
-	List	   *vars = pull_var_clause((Node *) list_make3(tlist, quals, rel->reltarget->exprs),
-									   PVC_RECURSE_AGGREGATES | PVC_RECURSE_PLACEHOLDERS);
-	ListCell   *lc;
-	Var		   *whole_row = NULL;
 	int			i;
 
-	foreach(lc, vars)
-	{
-		Var		   *var = lfirst(lc);
-
-		if (IsA(var, Var) && var->varno == rel->relid && var->varattno == 0)
-			whole_row = var;
-	}
 	scan->methods = &read_methods;
 	scan->flags = CUSTOMPATH_SUPPORT_PROJECTION;
-	scan->scan.plan.targetlist = tlist;
-	scan->scan.plan.qual = quals;
 	scan->custom_private = list_make4(makeString(pstrdup(entry->name)),
 									  makeInteger(entry->vid), makeInteger(entry->nbatches), makeInteger(whole_row != NULL));
 	/* scanrelid zero prevents ExecCustomScan from opening a catalog relation. */
@@ -303,13 +286,39 @@ read_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
 		Form_pg_attribute att = TupleDescAttr(entry->tupdesc, i);
 
 		scan->custom_scan_tlist = lappend(scan->custom_scan_tlist,
-										  makeTargetEntry((Expr *) makeVar(rel->relid, i + 1, att->atttypid,
+										  makeTargetEntry((Expr *) makeVar(rti, i + 1, att->atttypid,
 																		   att->atttypmod, att->attcollation, 0), i + 1,
 														  pstrdup(NameStr(att->attname)), false));
 	}
 	if (whole_row)
 		scan->custom_scan_tlist = lappend(scan->custom_scan_tlist,
 										  makeTargetEntry((Expr *) copyObject(whole_row), i + 1, NULL, false));
+	return scan;
+}
+
+static Plan *
+read_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
+		  List *tlist, List *clauses, List *children)
+{
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	TempResultEntry *entry = CataloglessRTEEntry(rte);
+	CustomScan *scan;
+	List	   *quals = extract_actual_clauses(clauses, false);
+	List	   *vars = pull_var_clause((Node *) list_make3(tlist, quals, rel->reltarget->exprs),
+									   PVC_RECURSE_AGGREGATES | PVC_RECURSE_PLACEHOLDERS);
+	ListCell   *lc;
+	Var		   *whole_row = NULL;
+
+	foreach(lc, vars)
+	{
+		Var		   *var = lfirst(lc);
+
+		if (IsA(var, Var) && var->varno == rel->relid && var->varattno == 0)
+			whole_row = var;
+	}
+	scan = CataloglessMakeReader(entry, rel->relid, whole_row);
+	scan->scan.plan.targetlist = tlist;
+	scan->scan.plan.qual = quals;
 	list_free(vars);
 	return (Plan *) scan;
 }

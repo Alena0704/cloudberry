@@ -141,6 +141,7 @@ extern void TempResultCheckCanDrop(const TempResultEntry *entry);
 extern void TempResultAcquireRef(const char *name, int32 vid, MemoryContext context);
 extern void CataloglessRegisterScanMethods(void);
 extern bool CataloglessIsRTE(RangeTblEntry *rte, int32 *vid);
+extern TempResultEntry *CataloglessLookupMarker(RangeTblEntry *rte);
 extern TempResultEntry *CataloglessRTEEntry(RangeTblEntry *rte);
 extern void CataloglessRegisterParser(void);
 extern Query *CataloglessTransformInsert(ParseState *, const InsertStmt *);
@@ -149,6 +150,7 @@ extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeT
 extern void CataloglessExecutorStart(QueryDesc *, int);
 extern void CataloglessProcessUtility(PlannedStmt *, const char *, bool, ProcessUtilityContext,
 									  ParamListInfo, QueryEnvironment *, DestReceiver *, QueryCompletion *);
+extern CustomScan *CataloglessMakeReader(TempResultEntry *, Index, Var *);
 extern CustomScan *CataloglessMakeWriter(Plan *, TempResultEntry *, bool);
 extern List *CataloglessPackDesc(TupleDesc desc);
 extern TupleDesc CataloglessUnpackDesc(List *data);
@@ -156,7 +158,7 @@ extern List *CataloglessPackPolicy(GpPolicy *policy);
 extern GpPolicy *CataloglessUnpackPolicy(List *data);
 extern bool CataloglessHasQuery(Query *query);
 extern bool catalogless_deny_references;
-extern bool catalogless_force_planner;
+extern bool catalogless_planning_write;
 extern ProcessUtility_hook_type catalogless_prev_utility;
 extern planner_hook_type catalogless_prev_planner;
 extern set_rel_pathlist_hook_type catalogless_prev_pathlist;

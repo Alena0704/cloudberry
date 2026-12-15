@@ -148,7 +148,7 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 	int			i;
 	NodeIdContext nodeids = {0};
 	uint64		count;
-	bool		force = catalogless_force_planner;
+	bool		saved_write = catalogless_planning_write;
 
 	PreventCommandIfParallelMode(append ? "INSERT" : "CREATE TABLE AS");
 	if (append)
@@ -166,12 +166,12 @@ run_write(Query *query, RangeVar *relation, IntoClause *into, int32 vid,
 	query->parentStmtType = PARENTSTMTTYPE_CTAS;
 	PG_TRY();
 	{
-		catalogless_force_planner = true;
+		catalogless_planning_write = true;
 		plan = pg_plan_query(query, text, 0, params);
 	}
 	PG_FINALLY();
 	{
-		catalogless_force_planner = force;
+		catalogless_planning_write = saved_write;
 	}
 	PG_END_TRY();
 	storedesc = ExecCleanTypeFromTL(plan->planTree->targetlist);
@@ -742,7 +742,7 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 {
 	Node	   *node = stmt->utilityStmt;
 	bool		deny = catalogless_deny_references;
-	bool		force = catalogless_force_planner;
+	bool		saved_write = catalogless_planning_write;
 	bool		explain_write = false;
 
 	if (IsA(node, DiscardStmt))
@@ -924,13 +924,13 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 	PG_TRY();
 	{
 		catalogless_deny_references = deny || !allows_queries(node);
-		catalogless_force_planner = force || explain_write;
+		catalogless_planning_write = saved_write || explain_write;
 		call_utility(stmt, text, readOnly, context, params, env, dest, qc);
 	}
 	PG_FINALLY();
 	{
 		catalogless_deny_references = deny;
-		catalogless_force_planner = force;
+		catalogless_planning_write = saved_write;
 	}
 	PG_END_TRY();
 }
