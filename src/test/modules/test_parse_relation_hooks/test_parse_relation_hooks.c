@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-/* Two providers share a name and only one of them accepts INSERT. */
+/* Two read-only providers share a name. */
 #include "postgres.h"
 
 #include "access/tupdesc.h"
@@ -61,7 +61,7 @@ resolve_read(ParseState *pstate, const RangeVar *rv, Node **replacement)
 }
 
 static bool
-resolve_write(ParseState *pstate, const RangeVar *rv, Node **replacement)
+resolve_other(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
 	if (rv->schemaname)
 		return false;
@@ -71,28 +71,17 @@ resolve_write(ParseState *pstate, const RangeVar *rv, Node **replacement)
 			elog(ERROR, "unexpected replacement for a name probe");
 		return true;
 	}
-	if (strcmp(rv->relname, "pr_shared") && strcmp(rv->relname, "pr_append"))
+	if (strcmp(rv->relname, "pr_shared") && strcmp(rv->relname, "pr_alternate"))
 		return false;
-	return resolve_alias(rv, replacement, "pr_write");
-}
-
-static Query *
-transform_insert(ParseState *pstate, const InsertStmt *stmt)
-{
-	InsertStmt *copy = copyObject((InsertStmt *) stmt);
-
-	copy->relation->schemaname = pstrdup("public");
-	copy->relation->relname = pstrdup("pr_write");
-	return transformStmt(pstate, (Node *) copy);
+	return resolve_alias(rv, replacement, "pr_other");
 }
 
 static ParseRelationHooks reader = {
 	.resolveFrom = resolve_read
 };
 
-static ParseRelationHooks writer = {
-	.resolveFrom = resolve_write,
-	.transformInsert = transform_insert
+static ParseRelationHooks other = {
+	.resolveFrom = resolve_other
 };
 
 void
@@ -106,7 +95,7 @@ _PG_init(void)
 Datum
 test_set_provider(PG_FUNCTION_ARGS)
 {
-	ParseRelationHooks *hooks = PG_GETARG_BOOL(0) ? &writer : &reader;
+	ParseRelationHooks *hooks = PG_GETARG_BOOL(0) ? &other : &reader;
 
 	if (PG_GETARG_BOOL(1))
 		register_parse_relation_hooks(hooks);

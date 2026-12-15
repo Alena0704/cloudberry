@@ -1,5 +1,5 @@
 LOAD 'test_parse_relation_hooks';
-CREATE FUNCTION test_set_provider(writable boolean, enabled boolean)
+CREATE FUNCTION test_set_provider(use_other boolean, enabled boolean)
 RETURNS void AS '$libdir/test_parse_relation_hooks', 'test_set_provider'
 LANGUAGE C STRICT;
 CREATE FUNCTION test_parse_enr(text)
@@ -7,14 +7,14 @@ RETURNS boolean AS '$libdir/test_parse_relation_hooks', 'test_parse_enr'
 LANGUAGE C STRICT;
 CREATE TABLE public.pr_shared(i int) DISTRIBUTED BY (i);
 CREATE TABLE public.pr_read(i int) DISTRIBUTED BY (i);
-CREATE TABLE public.pr_write(i int) DISTRIBUTED BY (i);
+CREATE TABLE public.pr_other(i int) DISTRIBUTED BY (i);
 INSERT INTO public.pr_shared VALUES (1);
 INSERT INTO public.pr_read VALUES (2);
-INSERT INTO public.pr_write VALUES (3);
+INSERT INTO public.pr_other VALUES (3);
 -- An invalid callback cannot detach the node being traversed.
 SELECT * FROM pr_unregister;
 ERROR:  cannot change relation providers during name resolution
--- Only the read-only provider is registered. Never write the hidden table.
+-- Only the first provider is registered. Never write the hidden table.
 PREPARE pr_plan AS SELECT * FROM pr_shared ORDER BY i;
 EXECUTE pr_plan;
  i 
@@ -26,7 +26,7 @@ INSERT INTO pr_shared VALUES (10);
 ERROR:  cannot modify relation "pr_shared" provided by an extension
 LINE 1: INSERT INTO pr_shared VALUES (10);
                     ^
--- The most recent provider owns both reads and writes.
+-- The newest provider wins. A CTE cannot make the target writable.
 SELECT test_set_provider(true, true);
  test_set_provider 
 -------------------
@@ -41,12 +41,14 @@ EXECUTE pr_plan;
 
 WITH pr_shared AS (SELECT 4 AS i)
 INSERT INTO pr_shared SELECT i FROM pr_shared;
+ERROR:  cannot modify relation "pr_shared" provided by an extension
+LINE 2: INSERT INTO pr_shared SELECT i FROM pr_shared;
+                    ^
 EXECUTE pr_plan;
  i 
 ---
  3
- 4
-(2 rows)
+(1 row)
 
 WITH pr_shared AS (SELECT 5 AS i) SELECT * FROM pr_shared;
  i 
@@ -76,8 +78,7 @@ SELECT * FROM gp_dist_random('public.pr_shared');
  1
 (1 row)
 
--- Re-register the reader last. A missing INSERT method on a claimed
--- name must not delegate to the writer. Declining a name must delegate.
+-- The first provider takes precedence again but declines pr_alternate.
 SELECT test_set_provider(false, false);
  test_set_provider 
 -------------------
@@ -100,14 +101,15 @@ INSERT INTO pr_shared VALUES (12);
 ERROR:  cannot modify relation "pr_shared" provided by an extension
 LINE 1: INSERT INTO pr_shared VALUES (12);
                     ^
-INSERT INTO pr_append VALUES (6);
-SELECT pr_append.i FROM pr_append ORDER BY i;
+INSERT INTO pr_alternate VALUES (6);
+ERROR:  cannot modify relation "pr_alternate" provided by an extension
+LINE 1: INSERT INTO pr_alternate VALUES (6);
+                    ^
+SELECT pr_alternate.i FROM pr_alternate ORDER BY i;
  i 
 ---
  3
- 4
- 6
-(3 rows)
+(1 row)
 
 UPDATE pr_shared SET i = 13;
 ERROR:  cannot modify relation "pr_shared" provided by an extension
@@ -128,13 +130,11 @@ SELECT * FROM public.pr_shared;
  1
 (1 row)
 
-SELECT * FROM public.pr_write ORDER BY i;
+SELECT * FROM public.pr_other ORDER BY i;
  i 
 ---
  3
- 4
- 6
-(3 rows)
+(1 row)
 
 -- Both remove operations must invalidate the name in the prepared query.
 SELECT test_set_provider(false, false);
@@ -147,9 +147,7 @@ EXECUTE pr_plan;
  i 
 ---
  3
- 4
- 6
-(3 rows)
+(1 row)
 
 SELECT test_set_provider(true, false);
  test_set_provider 
@@ -164,5 +162,5 @@ EXECUTE pr_plan;
 (1 row)
 
 DEALLOCATE pr_plan;
-DROP TABLE public.pr_shared, public.pr_read, public.pr_write;
+DROP TABLE public.pr_shared, public.pr_read, public.pr_other;
 DROP FUNCTION test_set_provider(boolean, boolean), test_parse_enr(text);

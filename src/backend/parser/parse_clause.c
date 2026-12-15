@@ -272,9 +272,24 @@ setTargetTable(ParseState *pstate, RangeVar *relation,
 	bool lockUpgraded = false;
 	LOCKMODE    lockmode;
 
-	/* INSERT already checked the target before processing its WITH clause. */
-	if (!pstate->p_is_insert)
-		(void) lookupTargetProvider(pstate, relation, false);
+	/*
+	 * ENRs hide tables of the same name, so we need to check for them first.
+	 * In contrast, CTEs don't hide tables (for this purpose).
+	 */
+	if (relation->schemaname == NULL &&
+		scanNameSpaceForENR(pstate, relation->relname))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
+						relation->relname)));
+
+	/* A provider must never redirect writes to a hidden catalog table. */
+	if (lookupRelationProvider(pstate, relation, NULL))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot modify relation \"%s\" provided by an extension",
+						relation->relname),
+				 parser_errposition(pstate, relation->location)));
 
 	/* Close old target; this could only happen for multi-action rules */
 	if (pstate->p_target_relation != NULL)

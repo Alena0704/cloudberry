@@ -708,8 +708,7 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 static Query *
 transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 {
-	Query	   *qry;
-	const ParseRelationHooks *provider;
+	Query	   *qry = makeNode(Query);
 	SelectStmt *selectStmt = (SelectStmt *) stmt->selectStmt;
 	List	   *exprList = NIL;
 	bool		isGeneralSelect;
@@ -729,17 +728,6 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 	/* There can't be any outer WITH to worry about */
 	Assert(pstate->p_ctenamespace == NIL);
 
-	/* A provider handling INSERT is responsible for the complete statement. */
-	provider = lookupTargetProvider(pstate, stmt->relation, true);
-	if (provider)
-	{
-		qry = provider->transformInsert(pstate, stmt);
-		if (!qry || !IsA(qry, Query))
-			elog(ERROR, "transformInsert did not return a Query");
-		return qry;
-	}
-
-	qry = makeNode(Query);
 	qry->commandType = CMD_INSERT;
 	pstate->p_is_insert = true;
 	pstate->p_is_on_conflict_update = false;

@@ -30,10 +30,8 @@
  * A NULL output requests only a name check (DML targets, gp_dist_random).
  * The answer must be the same in both modes.
  *
- * A local ENR also hides a DML target, while a CTE does not.  Once a
- * provider claims the name, only its optional transformInsert can allow
- * a write.  Return a complete analyzed Query including WITH and the
- * source, or raise ERROR.  Other writes are rejected by the parser.
+ * A local ENR also hides a DML target, while a CTE does not.  A name
+ * claimed by a provider cannot be the target of a modifying statement.
  *
  * Providers run before catalog lookup.  Honor qualification, privileges,
  * search_path and the position of pg_temp, including in SECURITY DEFINER
@@ -47,7 +45,6 @@ typedef struct ParseRelationHooks
 	dlist_node	node;
 	bool		(*resolveFrom) (ParseState *pstate, const RangeVar *rv,
 								  Node **replacement);
-	Query	   *(*transformInsert) (ParseState *pstate, const InsertStmt *stmt);
 } ParseRelationHooks;
 
 /* Check the structure size before accessing any fields. */
@@ -56,12 +53,8 @@ typedef struct ParseRelationHooks
 
 extern void RegisterParseRelationHooks(ParseRelationHooks *hooks, Size size);
 extern void unregister_parse_relation_hooks(ParseRelationHooks *hooks);
-extern const ParseRelationHooks *lookupRelationProvider(ParseState *pstate,
-													   const RangeVar *rv,
-													   Node **replacement);
-extern const ParseRelationHooks *lookupTargetProvider(ParseState *pstate,
-													 const RangeVar *target,
-													 bool isInsert);
+extern bool lookupRelationProvider(ParseState *pstate, const RangeVar *rv,
+								   Node **replacement);
 
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
 	"specified number of columns in WITH query \"%s\" must not " \

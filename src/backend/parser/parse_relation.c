@@ -145,7 +145,7 @@ unregister_parse_relation_hooks(ParseRelationHooks *hooks)
 	dlist_delete_from_thoroughly(&relation_hooks, &hooks->node);
 }
 
-static const ParseRelationHooks *
+static bool
 find_relation_provider(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
 	dlist_iter	iter;
@@ -164,61 +164,38 @@ find_relation_provider(ParseState *pstate, const RangeVar *rv, Node **replacemen
 				elog(ERROR, "resolveFrom returned an invalid FROM item");
 			*replacement = item;
 		}
-		return hooks;
+		return true;
 	}
-	return NULL;
+	return false;
 }
 
 /*
  * A resolver can recursively invoke the parser or throw an error.  Keep the
- * list stable until the outermost traversal finishes, including on error.
+ * list stable until the outermost traversal finishes. An enclosing handler
+ * can catch ERROR without aborting the transaction, so restore the guard
+ * here rather than relying on a transaction callback.
  */
-const ParseRelationHooks *
+bool
 lookupRelationProvider(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
-	const ParseRelationHooks *provider;
+	bool		found;
 
 	if (dlist_is_empty(&relation_hooks))
-		return NULL;
+		return false;
 	if (resolving_relation)
 		return find_relation_provider(pstate, rv, replacement);
 
 	PG_TRY();
 	{
 		resolving_relation = true;
-		provider = find_relation_provider(pstate, rv, replacement);
+		found = find_relation_provider(pstate, rv, replacement);
 	}
 	PG_FINALLY();
 	{
 		resolving_relation = false;
 	}
 	PG_END_TRY();
-	return provider;
-}
-
-/*
- * ENRs hide target tables, CTEs do not.  A claimed name must never fall
- * through to an earlier provider or to an unrelated catalog relation.
- */
-const ParseRelationHooks *
-lookupTargetProvider(ParseState *pstate, const RangeVar *target, bool isInsert)
-{
-	const ParseRelationHooks *provider;
-
-	if (!target->schemaname && scanNameSpaceForENR(pstate, target->relname))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
-						target->relname)));
-
-	provider = lookupRelationProvider(pstate, target, NULL);
-	if (provider && (!isInsert || !provider->transformInsert))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot modify relation \"%s\" provided by an extension",
-						target->relname),
-				 parser_errposition(pstate, target->location)));
-	return provider;
+	return found;
 }
 
 /*
