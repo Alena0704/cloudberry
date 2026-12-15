@@ -1,0 +1,115 @@
+-- Licensed to the Apache Software Foundation (ASF) under one or more
+-- contributor license agreements.  See the NOTICE file distributed with
+-- this work for additional information regarding copyright ownership.
+-- The ASF licenses this file to You under the Apache License, Version 2.0
+-- (the "License"); you may not use this file except in compliance with
+-- the License.  You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+-- Scope, source and target handling in parse_relation_hook.
+SET catalogless.enable = on;
+BEGIN;
+CREATE TABLE public.cr_stage(i int, x int) DISTRIBUTED BY (i);
+INSERT INTO public.cr_stage VALUES (1, 0);
+CREATE TEMP TABLE cr_stage WITH (catalogless) AS
+  SELECT 1 AS i, 7 AS x DISTRIBUTED BY (i);
+-- The CTE hides the source name, but cannot be the modification target.
+WITH cr_stage AS (SELECT 2 AS i, 8 AS x)
+INSERT INTO cr_stage SELECT * FROM cr_stage;
+SELECT * FROM cr_stage ORDER BY i;
+ i | x 
+---+---
+ 1 | 7
+ 2 | 8
+(2 rows)
+
+WITH cr_stage AS (SELECT 3 AS i)
+SELECT r.a, r.b, c.i FROM pg_temp.cr_stage r(a, b)
+JOIN LATERAL (SELECT i FROM cr_stage WHERE i > r.a) c ON true ORDER BY r.a;
+ a | b | i 
+---+---+---
+ 1 | 7 | 3
+ 2 | 8 | 3
+(2 rows)
+
+-- A permanent target can read a catalogless source. Never fall through
+-- to the permanent table for an unsupported, shadowed target.
+MERGE INTO public.cr_stage t USING cr_stage s ON t.i = s.i
+  WHEN MATCHED THEN UPDATE SET x = s.x
+  WHEN NOT MATCHED THEN INSERT (i, x) VALUES (s.i, s.x);
+SELECT * FROM public.cr_stage ORDER BY i;
+ i | x 
+---+---
+ 1 | 7
+ 2 | 8
+(2 rows)
+
+SAVEPOINT guard;
+MERGE INTO cr_stage t USING public.cr_stage s ON t.i = s.i
+  WHEN MATCHED THEN UPDATE SET x = 0;
+ERROR:  "cr_stage" is a catalogless temp table
+LINE 1: MERGE INTO cr_stage t USING public.cr_stage s ON t.i = s.i
+                   ^
+DETAIL:  Catalogless temp tables support SELECT, append-only INSERT and DROP TABLE.
+ROLLBACK TO guard;
+SELECT * FROM public.cr_stage ORDER BY i;
+ i | x 
+---+---
+ 1 | 7
+ 2 | 8
+(2 rows)
+
+-- Reanalysis must start from the original argument list and aliases.
+PREPARE cr_append(int) AS WITH src AS (SELECT $1 AS k)
+  INSERT INTO cr_stage SELECT v.a + src.k, v.b FROM cr_stage v(a,b), src;
+EXECUTE cr_append(10);
+SELECT * FROM cr_stage ORDER BY i;
+ i  | x 
+----+---
+  1 | 7
+  2 | 8
+ 11 | 7
+ 12 | 8
+(4 rows)
+
+DROP TABLE pg_temp.cr_stage;
+CREATE TEMP TABLE cr_stage WITH (catalogless) AS
+  SELECT 5 AS i, 19 AS x DISTRIBUTED BY (i);
+EXECUTE cr_append(20);
+SELECT * FROM cr_stage ORDER BY i;
+ i  | x  
+----+----
+  5 | 19
+ 25 | 19
+(2 rows)
+
+DEALLOCATE cr_append;
+-- Explicit marker calls bypass the RangeVar hook. Reject even folded
+-- arguments while storing a query and when replacing an existing policy.
+CREATE POLICY cr_policy ON public.cr_stage USING (true);
+SAVEPOINT definitions;
+ALTER POLICY cr_policy ON public.cr_stage USING
+  (EXISTS (SELECT 1 FROM catalogless.catalogless_scan(0 + 1, 'cr_stage') s(i int, x int)));
+ERROR:  catalog objects cannot reference catalogless temp tables
+ROLLBACK TO definitions;
+CREATE FUNCTION cr_body() RETURNS bigint LANGUAGE SQL BEGIN ATOMIC
+  SELECT count(*) FROM catalogless.catalogless_scan(1, 'cr_stage') s(i int, x int);
+END;
+ERROR:  catalog objects cannot reference catalogless temp tables
+ROLLBACK TO definitions;
+CREATE VIEW cr_view AS
+  SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') s(i int, x int);
+ERROR:  catalog objects cannot reference catalogless temp tables
+ROLLBACK TO definitions;
+CREATE MATERIALIZED VIEW cr_mat AS
+  SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') s(i int, x int)
+  DISTRIBUTED BY (i);
+ERROR:  catalog objects cannot reference catalogless temp tables
+ROLLBACK;
+RESET catalogless.enable;
