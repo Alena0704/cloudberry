@@ -47,9 +47,8 @@
 #include "parser/analyze.h"
 #include "parser/parse_relation.h"
 
-#include "storage/fd.h"
-
 typedef struct TempResultStream TempResultStream;
+typedef struct TempResultWriter TempResultWriter;
 
 #define TEMPRESULT_MAX_ENTRIES 1024
 #define CATALOGLESS_FORMAT_VERSION 1
@@ -83,9 +82,8 @@ typedef struct TempResultEntry
 	int			nbatches;		/* published prefix, starting at batch zero */
 	bool		dropped;		/* hidden until commit, restorable on abort */
 	off_t		end;			/* local byte offset after the last marker */
-	File		writer;			/* inter-transaction VFD, owned by a writer QE */
-	int32		writer_session; /* original session, even during gang reset */
-	bool		mapped;			/* path available to reader QEs */
+	TempResultWriter *writer;	/* present only on a writer QE or utility
+								 * backend */
 	bool		broken;
 	bool		writing;		/* reject recursive writes/drop while a
 								 * receiver runs */

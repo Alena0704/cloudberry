@@ -26,6 +26,7 @@
 #include "catalogless.h"
 #include "cdb/cdbvars.h"
 #include "miscadmin.h"
+#include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
@@ -34,10 +35,14 @@
 #include "utils/wait_event.h"
 #include "utils/workfile_mgr.h"
 
+/* Match BufFile component size and workfile file-count limit semantics. */
+#define COMPONENT_SIZE ((off_t) 0x40000000)
+
 typedef struct StoreKey
 {
 	int32		session;
 	int32		vid;
+	int32		part;
 } StoreKey;
 
 typedef struct StorePath
@@ -47,8 +52,19 @@ typedef struct StorePath
 	char		path[256];
 } StorePath;
 
+struct TempResultWriter
+{
+	int32		session;
+	workfile_set *set;			/* unpinned, lives until the last FileClose */
+	File	   *files;
+	int			nfiles;
+	int			nmapped;		/* registration of the last file can fail */
+};
+
 struct TempResultStream
 {
+	TempResultEntry *target;	/* writing */
+	int32		vid;			/* reading */
 	File		file;
 	off_t		offset;
 	size_t		pos;
@@ -68,7 +84,7 @@ request_storage(void)
 	if (prev_request)
 		prev_request();
 
-	/* Each live path owns one of the segment's workfile sets. */
+	/* Bound the directory on each segment independently of the session count. */
 	RequestAddinShmemSpace(hash_estimate_size(gp_workfile_max_entries,
 											  sizeof(StorePath)));
 	RequestNamedLWLockTranche("catalogless", 1);
@@ -109,22 +125,29 @@ store_session(void)
 }
 
 static void
-create_store(TempResultEntry *entry)
+add_component(TempResultEntry *entry)
 {
-	StoreKey	key = {store_session(), entry->vid};
+	TempResultWriter *writer = entry->writer;
+	StoreKey	key = {writer->session, entry->vid, writer->nfiles};
 	StorePath  *mapping;
 	char		prefix[64];
 	const char *path;
 	bool		found;
-	workfile_set *set;
+	File		file;
 
+	/* Record each interXact VFD before registration can raise a limit error. */
+	if (!writer->files)
+		writer->files = MemoryContextAlloc(TopMemoryContext, sizeof(File));
+	else
+		writer->files = repalloc_array(writer->files, File, writer->nfiles + 1);
 	snprintf(prefix, sizeof(prefix), "CTMPRES_%d_%d_", key.session, key.vid);
-	entry->writer = OpenTemporaryFile(true, prefix);
-	/* A single open VFD keeps the unpinned set and both byte charges alive. */
-	set = workfile_mgr_create_set("CataloglessTemp", prefix, false);
-	FileSetIsWorkfile(entry->writer);
-	RegisterFileWithSet(entry->writer, set);
-	path = FilePathName(entry->writer);
+	file = OpenTemporaryFile(true, prefix);
+	writer->files[writer->nfiles++] = file;
+	if (!writer->set)
+		writer->set = workfile_mgr_create_set("CataloglessTemp", prefix, false);
+	FileSetIsWorkfile(file);
+	RegisterFileWithSet(file, writer->set);
+	path = FilePathName(file);
 	if (strlen(path) >= sizeof(mapping->path))
 		elog(ERROR, "catalogless workfile path is too long");
 
@@ -133,31 +156,52 @@ create_store(TempResultEntry *entry)
 	if (!mapping || found)
 	{
 		LWLockRelease(paths_lock);
-		elog(ERROR, "could not register catalogless workfile for session %d, result %d",
-			 key.session, key.vid);
+		if (!mapping)
+			ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+							errmsg("catalogless workfile directory is full"),
+							errhint("Increase gp_workfile_max_entries.")));
+		elog(ERROR, "duplicate catalogless workfile for session %d, result %d, part %d",
+			 key.session, key.vid, key.part);
 	}
 	strlcpy(mapping->path, path, sizeof(mapping->path));
-	entry->writer_session = key.session;
-	entry->mapped = true;
+	writer->nmapped++;
 	LWLockRelease(paths_lock);
+}
+
+/* Never revisit an already closed VFD, including during error recovery. */
+static void
+remove_components(TempResultEntry *entry, int keep)
+{
+	TempResultWriter *writer = entry->writer;
+
+	while (writer->nfiles > keep)
+	{
+		int			part = writer->nfiles - 1;
+
+		if (part < writer->nmapped)
+		{
+			StoreKey	key = {writer->session, entry->vid, part};
+
+			LWLockAcquire(paths_lock, LW_EXCLUSIVE);
+			hash_search(paths, &key, HASH_REMOVE, NULL);
+			writer->nmapped--;
+			LWLockRelease(paths_lock);
+		}
+		writer->nfiles--;
+		FileClose(writer->files[part]);
+	}
 }
 
 void
 TempResultCloseWriter(TempResultEntry *entry)
 {
-	if (entry->mapped)
+	if (entry->writer)
 	{
-		StoreKey	key = {entry->writer_session, entry->vid};
-
-		LWLockAcquire(paths_lock, LW_EXCLUSIVE);
-		hash_search(paths, &key, HASH_REMOVE, NULL);
-		entry->mapped = false;
-		LWLockRelease(paths_lock);
-	}
-	if (entry->writer > 0)
-	{
-		FileClose(entry->writer);
-		entry->writer = 0;
+		remove_components(entry, 0);
+		if (entry->writer->files)
+			pfree(entry->writer->files);
+		pfree(entry->writer);
+		entry->writer = NULL;
 	}
 	entry->end = 0;
 	entry->broken = false;
@@ -181,9 +225,12 @@ TempResultCreateWriter(TempResultEntry *entry, int batch)
 								  entry->name, entry->nbatches, batch)));
 
 	if (!entry->writer)
-		create_store(entry);
+	{
+		entry->writer = MemoryContextAllocZero(TopMemoryContext, sizeof(TempResultWriter));
+		entry->writer->session = store_session();
+	}
 	stream = palloc0(sizeof(*stream));
-	stream->file = entry->writer;
+	stream->target = entry;
 	stream->offset = entry->end;
 	if (!entry->end)
 	{
@@ -201,10 +248,16 @@ flush_stream(TempResultStream *stream)
 
 	while (done < stream->pos)
 	{
-		int			n = FileWrite(stream->file, stream->buffer + done,
-								  stream->pos - done, stream->offset,
-								  WAIT_EVENT_BUFFILE_WRITE);
+		TempResultWriter *writer = stream->target->writer;
+		int			part = stream->offset / COMPONENT_SIZE;
+		off_t		offset = stream->offset % COMPONENT_SIZE;
+		size_t		amount = Min(stream->pos - done, (size_t) (COMPONENT_SIZE - offset));
+		int			n;
 
+		if (part == writer->nfiles)
+			add_component(stream->target);
+		n = FileWrite(writer->files[part], stream->buffer + done, amount,
+					  offset, WAIT_EVENT_BUFFILE_WRITE);
 		if (n <= 0)
 			ereport(ERROR, (errcode_for_file_access(),
 							errmsg("could not write catalogless workfile: %m")));
@@ -247,6 +300,8 @@ TempResultFinishWriter(TempResultEntry *entry, TempResultStream *stream)
 void
 TempResultTruncate(TempResultEntry *entry, off_t end)
 {
+	int			last;
+
 	if (!entry->writer || entry->broken)
 		return;
 	if (!end)
@@ -254,7 +309,10 @@ TempResultTruncate(TempResultEntry *entry, off_t end)
 		TempResultCloseWriter(entry);
 		return;
 	}
-	if (FileTruncate(entry->writer, end, WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
+	last = (end - 1) / COMPONENT_SIZE;
+	remove_components(entry, last + 1);
+	if (FileTruncate(entry->writer->files[last], end - last * COMPONENT_SIZE,
+					 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
 	{
 		entry->broken = true;
 		ereport(WARNING, (errcode_for_file_access(),
@@ -268,14 +326,31 @@ TempResultTruncate(TempResultEntry *entry, off_t end)
 TempResultStream *
 TempResultOpenReader(int32 vid)
 {
-	StoreKey	key = {store_session(), vid};
-	StorePath  *mapping;
-	char		path[sizeof(mapping->path)];
-	ResourceOwner oldowner = CurrentResourceOwner;
 	MemoryContext oldcontext;
 	TempResultStream *stream;
 
 	TempResultEnsureHash();
+	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	stream = palloc0(sizeof(*stream));
+	stream->vid = vid;
+	readers = lappend(readers, stream);
+	MemoryContextSwitchTo(oldcontext);
+	return stream;
+}
+
+static void
+open_component(TempResultStream *stream)
+{
+	StoreKey	key = {store_session(), stream->vid, stream->offset / COMPONENT_SIZE};
+	StorePath  *mapping;
+	char		path[sizeof(mapping->path)];
+	ResourceOwner oldowner = CurrentResourceOwner;
+
+	if (stream->file > 0)
+	{
+		FileClose(stream->file);
+		stream->file = 0;
+	}
 	LWLockAcquire(paths_lock, LW_SHARED);
 	mapping = hash_search(paths, &key, HASH_FIND, NULL);
 	if (mapping)
@@ -283,13 +358,9 @@ TempResultOpenReader(int32 vid)
 	LWLockRelease(paths_lock);
 	if (!mapping)
 		elog(ERROR, "missing catalogless workfile for session %d, result %d",
-			 key.session, vid);
+			 key.session, key.vid);
 
 	/* A cursor may first open the file in a savepoint it outlives. */
-	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
-	stream = palloc0(sizeof(*stream));
-	readers = lappend(readers, stream);
-	MemoryContextSwitchTo(oldcontext);
 	PG_TRY();
 	{
 		CurrentResourceOwner = TopTransactionResourceOwner;
@@ -303,7 +374,6 @@ TempResultOpenReader(int32 vid)
 		CurrentResourceOwner = oldowner;
 	}
 	PG_END_TRY();
-	return stream;
 }
 
 void
@@ -317,9 +387,13 @@ TempResultRead(TempResultStream *stream, void *data, size_t size)
 
 		if (stream->pos == stream->available)
 		{
-			int			bytes = FileRead(stream->file, stream->buffer, BLCKSZ,
-										 stream->offset, WAIT_EVENT_BUFFILE_READ);
+			off_t		offset = stream->offset % COMPONENT_SIZE;
+			int			bytes;
 
+			if (!offset)
+				open_component(stream);
+			bytes = FileRead(stream->file, stream->buffer, BLCKSZ,
+							 offset, WAIT_EVENT_BUFFILE_READ);
 			if (bytes < 0)
 				ereport(ERROR, (errcode_for_file_access(),
 								errmsg("could not read catalogless workfile: %m")));

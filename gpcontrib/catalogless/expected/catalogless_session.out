@@ -1,0 +1,135 @@
+-- Licensed to the Apache Software Foundation (ASF) under one or more
+-- contributor license agreements.  See the NOTICE file distributed with
+-- this work for additional information regarding copyright ownership.
+-- The ASF licenses this file to You under the Apache License, Version 2.0
+-- (the "License"); you may not use this file except in compliance with
+-- the License.  You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+-- No BEGIN around CTAS. A second statement must see the committed result.
+\pset format unaligned
+\pset tuples_only on
+SET optimizer = off;
+SET catalogless.enable = on;
+CREATE TEMP TABLE cls WITH (catalogless) AS
+SELECT i FROM generate_series(1,3) i DISTRIBUTED BY (i);
+PREPARE cls_read AS SELECT array_agg(i ORDER BY i) FROM cls;
+PREPARE cls_add(int) AS INSERT INTO cls VALUES ($1);
+EXECUTE cls_read;
+{1,2,3}
+EXECUTE cls_add(4);
+EXECUTE cls_read;
+{1,2,3,4}
+INSERT INTO cls SELECT i + 4 FROM cls;
+EXECUTE cls_read;
+{1,2,3,4,5,6,7,8}
+SELECT to_regclass('pg_temp.cls') IS NULL;
+t
+-- Only the suffix added in this transaction is lost.
+BEGIN;
+INSERT INTO cls VALUES (9);
+SAVEPOINT s;
+INSERT INTO cls VALUES (10);
+RELEASE s;
+EXECUTE cls_read;
+{1,2,3,4,5,6,7,8,9,10}
+ROLLBACK;
+EXECUTE cls_read;
+{1,2,3,4,5,6,7,8}
+-- Undo a top-level DROP and a new identity, including a released subxact.
+BEGIN;
+DROP TABLE cls;
+CREATE TEMP TABLE cls WITH (catalogless) AS SELECT 42 AS i DISTRIBUTED REPLICATED;
+EXECUTE cls_read;
+{42}
+ROLLBACK;
+EXECUTE cls_read;
+{1,2,3,4,5,6,7,8}
+BEGIN;
+SAVEPOINT s;
+DROP TABLE cls;
+RELEASE s;
+ROLLBACK;
+EXECUTE cls_add(9);
+EXECUTE cls_read;
+{1,2,3,4,5,6,7,8,9}
+DEALLOCATE cls_read;
+DEALLOCATE cls_add;
+-- Exercise all actions together, including empty readers after DELETE ROWS.
+BEGIN;
+CREATE TEMP TABLE cls_keep WITH (catalogless) ON COMMIT PRESERVE ROWS AS
+SELECT * FROM cls DISTRIBUTED RANDOMLY;
+CREATE TEMP TABLE cls_empty WITH (catalogless) ON COMMIT DELETE ROWS AS
+SELECT * FROM cls DISTRIBUTED REPLICATED;
+CREATE TEMP TABLE cls_short WITH (catalogless) ON COMMIT DROP AS
+SELECT * FROM cls DISTRIBUTED BY (i);
+PREPARE cls_empty_read AS SELECT count(*), sum(i) FROM cls_empty;
+EXECUTE cls_empty_read;
+9|45
+SELECT count(*) FROM cls_short;
+9
+COMMIT;
+SELECT count(*), sum(i) FROM cls_keep;
+9|45
+EXECUTE cls_empty_read;
+0|
+SELECT * FROM cls_short;
+ERROR:  relation "cls_short" does not exist
+LINE 1: SELECT * FROM cls_short;
+                      ^
+BEGIN;
+INSERT INTO cls_empty SELECT * FROM cls_empty;
+INSERT INTO cls_empty VALUES (10), (11);
+EXECUTE cls_empty_read;
+2|21
+ROLLBACK;
+EXECUTE cls_empty_read;
+0|
+BEGIN;
+INSERT INTO cls_empty VALUES (12);
+EXECUTE cls_empty_read;
+1|12
+COMMIT;
+EXECUTE cls_empty_read;
+0|
+DEALLOCATE cls_empty_read;
+-- Top-level abort of a new result must release its name.
+BEGIN;
+CREATE TEMP TABLE cls_new WITH (catalogless) AS SELECT 1 AS i DISTRIBUTED REPLICATED;
+ROLLBACK;
+CREATE TEMP TABLE cls_new WITH (catalogless) AS SELECT 2 AS i DISTRIBUTED REPLICATED;
+SELECT * FROM cls_new;
+2
+DROP TABLE cls_new;
+SET catalogless.enable = off;
+SELECT count(*) FROM cls;
+9
+SET catalogless.enable = on;
+BEGIN;
+DISCARD TEMP;
+ROLLBACK;
+SELECT count(*) FROM cls;
+9
+INSERT INTO cls VALUES (10);
+SELECT count(*) FROM cls;
+10
+DISCARD TEMP;
+CREATE TEMP TABLE cls WITH (catalogless) AS SELECT 20 AS i DISTRIBUTED REPLICATED;
+SELECT * FROM cls;
+20
+DISCARD ALL;
+NOTICE:  command without clusterwide effect
+HINT:  Consider alternatives as DEALLOCATE ALL, or DISCARD TEMP if a clusterwide effect is desired.
+SET catalogless.enable = on;
+CREATE TEMP TABLE cls WITH (catalogless) AS SELECT 30 AS i DISTRIBUTED REPLICATED;
+SELECT * FROM cls;
+30
+DROP TABLE cls;
+RESET catalogless.enable;
+RESET optimizer;
