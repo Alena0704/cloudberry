@@ -20,16 +20,22 @@ limitations under the License.
 Load `catalogless` through `shared_preload_libraries` on the coordinator
 and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
 in the target database. The server must include the relation hook registry
-(`register_parse_relation_hooks`), the per-query distributed function option
-in `OptimizerOptions` and the MPP plan and workfile fixes.
+(`register_parse_relation_hooks`), support for fixed-location table functions
+in both planners and the MPP plan and workfile fixes.
 Build and install the server and module together on every node. Rebuild any
 other relation providers for the new resolver and optional INSERT callback.
 
-To upgrade from versions 1.0 through 1.2, install the library and SQL scripts
-on all nodes, restart the cluster, then run
-`ALTER EXTENSION catalogless UPDATE TO '1.3'` in every database that has the
-extension. Version 1.3 adds the internal function that registers names on
-segments outside a table's distribution policy.
+To upgrade from versions 1.0 through 1.3, install the new binaries and SQL
+scripts on all nodes, restart the cluster and run the following command in
+each database that has the extension.
+
+```sql
+ALTER EXTENSION catalogless UPDATE TO '1.4';
+```
+
+Version 1.4 declares `catalogless_scan` with `EXECUTE ON ALL SEGMENTS`.
+Before the SQL upgrade, reads using the old `EXECUTE ON ANY` declaration
+continue to use the PostgreSQL planner.
 
 ## Lifetime
 
@@ -258,8 +264,13 @@ join that the PostgreSQL planner could perform locally.
 
 The PostgreSQL planner handles replicated or partial-segment results,
 `optimizer = off` and queries that ORCA declines, such as whole-row
-references. Both paths use the same files, batch boundaries and transaction
-rules. Catalogless disables direct dispatch during planning of reads and
+references. If the extension cannot map a GPORCA scan to the stored tuple
+descriptor, it replans the original query once with the PostgreSQL planner
+before execution. Enable `optimizer_trace_fallback` for diagnostics. Invalid
+marker calls and access violations still raise errors.
+
+Both paths use the same files, batch boundaries and transaction rules.
+Catalogless disables direct dispatch during planning of reads and
 writes so other hooks see all participating segments. For example, Anser
 uses this set to count the producers of a runtime filter.
 

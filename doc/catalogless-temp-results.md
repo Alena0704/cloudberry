@@ -134,19 +134,34 @@ definitions. The PostgreSQL planner uses the path hook to build a
 CataloglessRead CustomScan with the saved distribution policy.
 
 With `optimizer = on`, catalogless validates each marker and its column
-definitions before ORCA translates the query to DXL. When all catalogless
-inputs and the write policy permit it, the extension includes the marker
-OID in `OptimizerOptions.distributed_tvfs` for this plan. ORCA can then
-use Motions even if this is the only distributed input. It assumes random
-distribution, which can require extra redistribution for a hash join.
-No function metadata changes in the shared optimizer cache.
+definitions before ORCA translates the query to DXL. Version 1.4 declares
+the marker `EXECUTE ON ALL SEGMENTS`. GPORCA reads `pg_proc.proexeclocation`
+into `IMDFunction` and includes the location in function metadata in
+minidumps. For a set-returning function in FROM with constant arguments,
+`ALL SEGMENTS` yields random distribution and `COORDINATOR` yields a
+singleton on the coordinator. The distributed case allows Motions even
+when the function is the only input and prevents direct dispatch from
+skipping segments. The PostgreSQL planner evaluates correlated filters
+above the Motion when a function has a fixed execution location.
 
 After optimization the extension replaces marker FunctionScans with
 CataloglessRead in the main plan and subplans. The scan remaps variables
 in ORCA's projections and filters to its tuple slot. Join order, Motions
-and slice assignments stay intact. The same CataloglessWrite wraps
-the planned CTAS source for creation and append. Replicated and partial
-policies use the PostgreSQL planner, as do unsupported ORCA queries.
+and slice assignments stay intact. If a scan cannot be mapped, the
+extension discards the candidate and replans the original query once
+with the PostgreSQL planner. No tuples have been read or written at this
+point. The same CataloglessWrite wraps the planned CTAS source for
+creation and append. Replicated and partial policies use the PostgreSQL
+planner, as do reads with a pre-1.4 marker.
+
+A hash key depends on the table ID in the call. The same function can
+read tables with different distribution keys, so a catalog declaration
+alone cannot tell ORCA when two inputs are colocated. A future Cloudberry
+`SupportRequestDistribution` could pass the function arguments to a
+`prosupport` function and return the key columns and hash operator
+families. ORCA would need to support extension-provided support functions
+and validate the answer for each call. Until then it may add a Motion to
+a join on the stored distribution key.
 
 Direct dispatch is disabled for both planners while planning catalogless
 reads and writes so other hooks see all participating segments.
