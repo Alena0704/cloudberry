@@ -63,6 +63,9 @@ BEGIN
   END LOOP;
 END $$;
 
+-- Whole-row Vars need the composite slot provided by the PostgreSQL path.
+SELECT s FROM co_stage s WHERE i = 17;
+SELECT row_to_json(s) FROM co_stage s WHERE i = 17;
 -- The scan must read all files even with a constant on a heap hash key.
 SELECT count(*), sum(a.k) FROM co_copy a JOIN co_src b USING (i) WHERE b.i = 17;
 SELECT count(*), sum(a.k) FROM co_copy a JOIN co_stage b USING (i);

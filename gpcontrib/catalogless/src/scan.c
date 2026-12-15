@@ -332,17 +332,15 @@ CataloglessSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTb
 
 	if (catalogless_prev_pathlist)
 		catalogless_prev_pathlist(root, rel, rti, rte);
-	if (!CataloglessIsRTE(rte, NULL))
-		return;
 	entry = CataloglessRTEEntry(rte);
-	if (IS_DUMMY_REL(rel))
+	if (!entry || IS_DUMMY_REL(rel))
 		return;
 	policy = entry->policy;
 
 	/*
-	 * The marker is an RTE_FUNCTION, whose ordinary path assumes local
-	 * execution. Move correlated restrictions above the Motion, as core does
-	 * for distributed relations, before it applies bring_to_outer_query().
+	 * Older installations still declare EXECUTE ON ANY. In that case the
+	 * planner leaves correlated filters here. Move them above the Motion
+	 * just as core does for the EXECUTE ON ALL SEGMENTS marker.
 	 */
 	if (!GpPolicyIsEntry(policy))
 	{

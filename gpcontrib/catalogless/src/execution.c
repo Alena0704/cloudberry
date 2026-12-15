@@ -82,7 +82,13 @@ typedef struct OrcaPlan
 {
 	plan_tree_base_prefix base;
 	List	   *entries;
+	CustomScan *reader;
+	bool		unsupported;
 } OrcaPlan;
+
+StaticAssertDecl(offsetof(CustomScan, scan) == 0 && offsetof(Scan, plan) == 0 &&
+				 offsetof(Plan, type) == 0,
+				 "CustomScan must begin with a Plan node tag");
 
 /*
  * The translator can fold projections (including CTAS expressions) into
@@ -91,22 +97,30 @@ typedef struct OrcaPlan
 static Node *
 scan_expression(Node *node, void *arg)
 {
-	CustomScan *scan = arg;
+	OrcaPlan   *context = arg;
 
-	if (!node)
-		return NULL;
+	if (!node || context->unsupported)
+		return node;
 	if (IsA(node, Var))
 	{
-		Var		   *var = copyObject((Var *) node);
+		Var		   *var = (Var *) node;
+		List	   *columns = context->reader->custom_scan_tlist;
 		TargetEntry *column;
 		Var		   *source;
 
-		if (var->varattno <= 0 || var->varattno > list_length(scan->custom_scan_tlist))
-			elog(ERROR, "invalid column number in catalogless function scan");
-		column = list_nth_node(TargetEntry, scan->custom_scan_tlist, var->varattno - 1);
+		if (var->varattno <= 0 || var->varattno > list_length(columns))
+		{
+			context->unsupported = true;
+			return node;
+		}
+		column = list_nth_node(TargetEntry, columns, var->varattno - 1);
 		source = castNode(Var, column->expr);
 		if (var->varno != source->varno || var->vartype != source->vartype)
-			elog(ERROR, "unexpected column in catalogless function scan");
+		{
+			context->unsupported = true;
+			return node;
+		}
+		var = copyObject(var);
 		var->varno = INDEX_VAR;
 		return (Node *) var;
 	}
@@ -122,34 +136,78 @@ replace_marker(Node *node, void *arg)
 {
 	OrcaPlan   *context = arg;
 
-	if (!node)
-		return NULL;
+	if (!node || context->unsupported)
+		return node;
 	if (IsA(node, FunctionScan))
 	{
 		FunctionScan *func = (FunctionScan *) node;
 		PlannedStmt *stmt = (PlannedStmt *) context->base.node;
 		Index		rti = func->scan.scanrelid;
-		RangeTblEntry *rte = rt_fetch(rti, stmt->rtable);
-		TempResultEntry *entry = CataloglessLookupMarker(rte);
+		RangeTblEntry *rte;
+		ListCell   *lc;
+		int32		vid;
+		char	   *name;
 
-		if (entry)
+		if (rti == 0 || rti > list_length(stmt->rtable))
 		{
+			context->unsupported = true;
+			return node;
+		}
+		rte = rt_fetch(rti, stmt->rtable);
+		if (CataloglessIsRTE(rte, &vid, &name))
+		{
+			TempResultEntry *entry = TempResultLookup(name);
 			CustomScan *scan;
 
-			if (!list_member_ptr(context->entries, entry))
-				elog(ERROR, "unexpected catalogless scan in ORCA plan");
+			/* The original RTE already passed owner and descriptor checks. */
+			if (!entry || entry->vid != vid || !list_member_ptr(context->entries, entry) ||
+				func->funcordinality || list_length(func->functions) != 1 ||
+				!equal(linitial_node(RangeTblFunction, func->functions)->funcexpr,
+					   linitial_node(RangeTblFunction, rte->functions)->funcexpr))
+			{
+				context->unsupported = true;
+				return node;
+			}
 			scan = CataloglessMakeReader(entry, rti, NULL);
 			scan->scan.plan = func->scan.plan;
 			NodeSetTag(scan, T_CustomScan);
 
+			context->reader = scan;
 			scan->scan.plan.targetlist =
-				(List *) scan_expression((Node *) func->scan.plan.targetlist, scan);
+				(List *) scan_expression((Node *) func->scan.plan.targetlist, context);
 			scan->scan.plan.qual =
-				(List *) scan_expression((Node *) func->scan.plan.qual, scan);
+				(List *) scan_expression((Node *) func->scan.plan.qual, context);
 			return (Node *) scan;
+		}
+
+		/* Do not leave an executable marker behind if the RTE changed. */
+		foreach(lc, func->functions)
+		{
+			RangeTblFunction *rtfunc = lfirst_node(RangeTblFunction, lc);
+
+			if (IsA(rtfunc->funcexpr, FuncExpr) &&
+				((FuncExpr *) rtfunc->funcexpr)->funcid == CataloglessScanFunction())
+			{
+				context->unsupported = true;
+				return node;
+			}
 		}
 	}
 	return plan_tree_mutator(node, replace_marker, arg, false);
+}
+
+static bool
+bind_orca_scans(PlannedStmt *stmt, List *entries)
+{
+	OrcaPlan	context = {0};
+	ListCell   *lc;
+
+	exec_init_plan_tree_base(&context.base, stmt);
+	context.entries = entries;
+	stmt->planTree = (Plan *) replace_marker((Node *) stmt->planTree, &context);
+	foreach(lc, stmt->subplans)
+		lfirst(lc) = replace_marker(lfirst(lc), &context);
+	return !context.unsupported;
 }
 
 PlannedStmt *
@@ -188,7 +246,28 @@ CataloglessPlanner(Query *query, const char *text, int options,
 		optimizer = use_orca;
 		gp_enable_direct_dispatch = false;
 		optimizer_enable_direct_dispatch = false;
-		result = next_planner(query, text, options, params, optimizerOptions);
+		if (use_orca && inputs.entries)
+		{
+			OptimizerOptions opts = *optimizerOptions;
+
+			/*
+			 * A planner can mutate its input. Preserve the original query for
+			 * one retry if an optimized scan cannot use our tuple slot. Do not
+			 * intercept real SQL errors, including access and type errors.
+			 */
+			result = next_planner(copyObject(query), text, options, params, &opts);
+			if (result->planGen == PLANGEN_OPTIMIZER &&
+				!bind_orca_scans(result, inputs.entries))
+			{
+				if (optimizer_trace_fallback)
+					ereport(INFO,
+							(errmsg("falling back to the PostgreSQL planner for an unsupported catalogless scan")));
+				optimizer = false;
+				result = next_planner(query, text, options, params, optimizerOptions);
+			}
+		}
+		else
+			result = next_planner(query, text, options, params, optimizerOptions);
 	}
 	PG_FINALLY();
 	{
@@ -197,18 +276,6 @@ CataloglessPlanner(Query *query, const char *text, int options,
 		optimizer_enable_direct_dispatch = saved_orca_dispatch;
 	}
 	PG_END_TRY();
-
-	if (result->planGen == PLANGEN_OPTIMIZER && inputs.entries)
-	{
-		OrcaPlan	context;
-		ListCell   *lc;
-
-		exec_init_plan_tree_base(&context.base, result);
-		context.entries = inputs.entries;
-		result->planTree = (Plan *) replace_marker((Node *) result->planTree, &context);
-		foreach(lc, result->subplans)
-			lfirst(lc) = replace_marker(lfirst(lc), &context);
-	}
 	return result;
 }
 
