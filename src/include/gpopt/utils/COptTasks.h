@@ -117,6 +117,7 @@ struct SOptContext
 
 	// other options pass by OptimizerOptions
 	BOOL m_create_vec_plan;
+	const List *m_distributed_tvfs{nullptr};
 
 };	// struct SOptContext
 

@@ -66,6 +66,7 @@ CParseHandlerOptimizerConfig::~CParseHandlerOptimizerConfig()
 {
 	CRefCount::SafeRelease(m_pbs);
 	CRefCount::SafeRelease(m_optimizer_config);
+	CRefCount::SafeRelease(m_distributed_tvfs);
 }
 
 //---------------------------------------------------------------------------
@@ -145,6 +146,15 @@ CParseHandlerOptimizerConfig::StartElement(
 			m_parse_handler_mgr->GetDXLMemoryManager(), element_local_name);
 		GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiDXLUnexpectedTag,
 				   str->GetBuffer());
+	}
+
+	const XMLCh *tvfs = CDXLOperatorFactory::ExtractAttrValue(
+		attrs, EdxltokenDistributedTVFs, EdxltokenOptimizerConfig, true);
+	if (nullptr != tvfs)
+	{
+		m_distributed_tvfs = CDXLOperatorFactory::ExtractConvertMdIdsToArray(
+			m_parse_handler_mgr->GetDXLMemoryManager(), tvfs,
+			EdxltokenDistributedTVFs, EdxltokenOptimizerConfig);
 	}
 
 	CParseHandlerBase *pphWindowOids = CParseHandlerFactory::GetParseHandler(
@@ -274,6 +284,8 @@ CParseHandlerOptimizerConfig::EndElement(const XMLCh *const,  // element_uri,
 
 	m_optimizer_config = GPOS_NEW(m_mp) COptimizerConfig(
 		pec, stats_config, pcteconfig, pcm, phint, pplanhint, pwindowoidsGPDB, false);
+	m_optimizer_config->SetDistributedTVFs(m_distributed_tvfs);
+	m_distributed_tvfs = nullptr;
 
 	CParseHandlerTraceFlags *pphTraceFlags =
 		dynamic_cast<CParseHandlerTraceFlags *>((*this)[this->Length() - 1]);

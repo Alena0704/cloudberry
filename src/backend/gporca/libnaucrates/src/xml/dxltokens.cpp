@@ -62,6 +62,7 @@ CDXLTokens::Init(CMemoryPool *mp)
 		{EdxltokenY, GPOS_WSZ_LIT("Y")},
 
 		{EdxltokenOptimizerConfig, GPOS_WSZ_LIT("OptimizerConfig")},
+		{EdxltokenDistributedTVFs, GPOS_WSZ_LIT("DistributedTVFs")},
 		{EdxltokenEnumeratorConfig, GPOS_WSZ_LIT("EnumeratorConfig")},
 		{EdxltokenStatisticsConfig, GPOS_WSZ_LIT("StatisticsConfig")},
 		{EdxltokenDampingFactorFilter, GPOS_WSZ_LIT("DampingFactorFilter")},

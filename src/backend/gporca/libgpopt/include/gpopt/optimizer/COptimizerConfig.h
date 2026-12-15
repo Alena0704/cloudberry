@@ -22,6 +22,7 @@
 #include "gpopt/engine/CHint.h"
 #include "gpopt/engine/CStatisticsConfig.h"
 #include "gpopt/hints/CPlanHint.h"
+#include "naucrates/md/IMDId.h"
 
 namespace gpopt
 {
@@ -71,6 +72,8 @@ private:
 
 	// should generate parallel plans ?
 	BOOL m_create_parallel_plan;
+
+	gpmd::IMdIdArray *m_distributed_tvfs{nullptr};
 
 public:
 	// ctor
@@ -130,6 +133,15 @@ public:
 	{
 		return m_plan_hint;
 	}
+
+	// Adopt the optional per-query distribution overrides.
+	void
+	SetDistributedTVFs(gpmd::IMdIdArray *tvfs)
+	{
+		GPOS_ASSERT(nullptr == m_distributed_tvfs);
+		m_distributed_tvfs = tvfs;
+	}
+	BOOL IsDistributedTVF(const gpmd::IMDId *mdid) const;
 
 	// parallel plans setting
 	BOOL

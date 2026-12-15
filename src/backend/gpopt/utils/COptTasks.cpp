@@ -970,6 +970,20 @@ COptTasks::OptimizeTask(void *ptr)
 			CPlanHint *plan_hints = GetPlanHints(mp, opt_ctxt->m_query);
 			COptimizerConfig *optimizer_config =
 				CreateOptimizerConfig(mp, cost_model, plan_hints, opt_ctxt->m_create_parallel_plan);
+
+			// These overrides belong to this optimization, never to the MD cache.
+			if (NIL != opt_ctxt->m_distributed_tvfs)
+			{
+				IMdIdArray *tvfs = GPOS_NEW(mp) IMdIdArray(mp);
+				ListCell *lc;
+				foreach (lc, opt_ctxt->m_distributed_tvfs)
+				{
+					tvfs->Append(GPOS_NEW(mp) CMDIdGPDB(IMDId::EmdidGeneral,
+													   lfirst_oid(lc)));
+				}
+				optimizer_config->SetDistributedTVFs(tvfs);
+			}
+
 			CConstExprEvaluatorProxy expr_eval_proxy(mp, &mda);
 			IConstExprEvaluator *expr_evaluator =
 				GPOS_NEW(mp) CConstExprEvaluatorDXL(mp, &mda, &expr_eval_proxy);
@@ -985,7 +999,8 @@ COptTasks::OptimizeTask(void *ptr)
 			BOOL is_master_only =
 				!optimizer_enable_motions ||
 				(!optimizer_enable_motions_masteronly_queries &&
-				 !query_to_dxl_translator->HasDistributedTables());
+				 !query_to_dxl_translator->HasDistributedTables() &&
+				 NIL == opt_ctxt->m_distributed_tvfs);
 			// See NoteDistributionPolicyOpclasses() in src/backend/gpopt/translate/CTranslatorQueryToDXL.cpp
 			BOOL use_legacy_opfamilies =
 				(query_to_dxl_translator->GetDistributionHashOpsKind() ==
@@ -1196,6 +1211,7 @@ COptTasks::GPOPTOptimizedPlan(Query *query, SOptContext *gpopt_context, Optimize
 	gpopt_context->m_should_generate_plan_stmt = true;
 	// Copy options in `OptimizerOptions` to `SOptContext`
 	gpopt_context->m_create_vec_plan = opts->create_vectorization_plan;
+	gpopt_context->m_distributed_tvfs = opts->distributed_tvfs;
 	gpopt_context->m_create_parallel_plan = opts->create_parallel_plan;
 	Execute(&OptimizeTask, gpopt_context);
 	return gpopt_context->m_plan_stmt;

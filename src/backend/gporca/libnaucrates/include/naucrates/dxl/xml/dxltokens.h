@@ -47,6 +47,7 @@ enum Edxltoken
 	EdxltokenY,
 
 	EdxltokenOptimizerConfig,
+	EdxltokenDistributedTVFs,
 	EdxltokenEnumeratorConfig,
 	EdxltokenStatisticsConfig,
 	EdxltokenDampingFactorFilter,

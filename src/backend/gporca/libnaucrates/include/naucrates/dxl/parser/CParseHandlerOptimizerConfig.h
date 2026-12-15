@@ -15,6 +15,7 @@
 #include "gpos/base.h"
 
 #include "naucrates/dxl/parser/CParseHandlerBase.h"
+#include "naucrates/md/IMDId.h"
 
 // fwd decl
 namespace gpos
@@ -44,6 +45,7 @@ private:
 
 	// optimizer configuration
 	COptimizerConfig *m_optimizer_config;
+	gpmd::IMdIdArray *m_distributed_tvfs{nullptr};
 
 	// process the start of an element
 	void StartElement(

@@ -325,7 +325,7 @@ planner(Query *parse, const char *query_string, int cursorOptions,
 	bool		log_optimization_time = gp_log_optimization_time;
 	OptimizerOptions *optimizer_options;
 
-	optimizer_options = palloc(sizeof(OptimizerOptions));
+	optimizer_options = palloc0(sizeof(OptimizerOptions));
 	optimizer_options->create_vectorization_plan = false;
 
 	/*

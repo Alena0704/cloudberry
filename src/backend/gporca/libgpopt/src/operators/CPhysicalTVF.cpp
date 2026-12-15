@@ -15,11 +15,13 @@
 
 #include "gpopt/base/CCTEMap.h"
 #include "gpopt/base/CColRefSet.h"
+#include "gpopt/base/CDistributionSpecRandom.h"
 #include "gpopt/base/CDistributionSpecSingleton.h"
 #include "gpopt/base/CDistributionSpecUniversal.h"
 #include "gpopt/base/COptCtxt.h"
 #include "gpopt/metadata/CName.h"
 #include "gpopt/operators/CExpressionHandle.h"
+#include "gpopt/optimizer/COptimizerConfig.h"
 
 using namespace gpopt;
 
@@ -266,6 +268,14 @@ CPhysicalTVF::PosDerive(CMemoryPool *mp,
 CDistributionSpec *
 CPhysicalTVF::PdsDerive(CMemoryPool *mp, CExpressionHandle &exprhdl) const
 {
+	// A distributed provider owns different rows on each segment. Neither
+	// singleton nor universal execution preserves its result.
+	if (COptCtxt::PoctxtFromTLS()->GetOptimizerConfig()->IsDistributedTVF(
+			m_func_mdid))
+	{
+		return GPOS_NEW(mp) CDistributionSpecRandom();
+	}
+
 	if (exprhdl.NeedsSingletonExecution())
 	{
 		return GPOS_NEW(mp) CDistributionSpecSingleton();
