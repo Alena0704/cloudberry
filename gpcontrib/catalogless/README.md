@@ -20,7 +20,8 @@ limitations under the License.
 Load `catalogless` through `shared_preload_libraries` on the coordinator
 and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
 in the target database. The server must include the relation hook registry
-(`register_parse_relation_hooks`) and the MPP plan and workfile fixes.
+(`register_parse_relation_hooks`), the per-query distributed function option
+in `OptimizerOptions` and the MPP plan and workfile fixes.
 Build and install the server and module together on every node. Rebuild any
 other relation providers for the new resolver and optional INSERT callback.
 
@@ -231,10 +232,35 @@ The session registry allows up to 1,024 identities including hidden entries
 retained for rollback. Results have no relation OID or per-result catalog
 dependencies. Use built-in non-composite columns, built-in collations and
 built-in distribution operator classes. Supported operations include SELECT,
-append-only INSERT and DROP TABLE. Queries involving these results use the
-PostgreSQL planner, including in sessions with ORCA enabled. Catalogless
-disables direct dispatch during planning of reads and writes so other hooks
-see the same set of segments that will execute the plan. For example, Anser
+append-only INSERT and DROP TABLE.
+
+## Choosing the optimizer
+
+With `optimizer = on`, GPORCA can plan SELECT, CTAS and INSERT sources for
+hash-distributed and randomly distributed results on all segments. CTAS and
+INSERT use the server's CTAS planning path and honor `optimizer_enable_ctas`.
+Run this example on a cluster built with ORCA.
+
+```sql
+SET optimizer = on;
+SET catalogless.enable = on;
+CREATE TEMP TABLE co_example WITH (catalogless) AS
+SELECT i FROM generate_series(1, 120) i DISTRIBUTED BY (i);
+EXPLAIN (COSTS OFF) SELECT count(*) FROM co_example;
+DROP TABLE co_example;
+```
+
+Look for both `Optimizer: GPORCA` and `Custom Scan (CataloglessRead)`.
+Each segment reads its own files. ORCA treats the scan as randomly
+distributed even when the file contents are partitioned by a hash key.
+It uses its table-function estimates and can add a redistribution to a
+join that the PostgreSQL planner could perform locally.
+
+The PostgreSQL planner handles replicated or partial-segment results,
+`optimizer = off` and queries that ORCA declines, such as whole-row
+references. Both paths use the same files, batch boundaries and transaction
+rules. Catalogless disables direct dispatch during planning of reads and
+writes so other hooks see all participating segments. For example, Anser
 uses this set to count the producers of a runtime filter.
 
 ## Regression tests
@@ -246,7 +272,8 @@ actions, held cursors across commit, DISCARD with a live reader and rejection
 of user-issued PREPARE TRANSACTION. The workfile test checks retained byte
 charges and rollback after failed appends. The relation test exercises
 CTE shadowing, qualified names, MERGE, prepared INSERT after recreation
-and direct marker calls in stored definitions.
+and direct marker calls in stored definitions. The ORCA test checks actual
+plans, joins, projections during append, cached reads and savepoint rollback.
 
 Run `make -C src/test/modules/test_parse_relation_hooks install installcheck`
 to test two relation providers on a development cluster without catalogless.

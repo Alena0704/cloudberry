@@ -130,10 +130,26 @@ In particular, resolving an explicit schema with
 raises an error if the user lacks USAGE.
 
 The replacement RangeFunction carries the virtual result ID and the column
-definitions. The path hook supplies a CataloglessRead CustomScan
-with the saved distribution policy. Queries using these scans and writes run
-with the PostgreSQL planner even when the session uses ORCA. Direct dispatch
-is disabled before planning so other hooks see all participating segments.
+definitions. The PostgreSQL planner uses the path hook to build a
+CataloglessRead CustomScan with the saved distribution policy.
+
+With `optimizer = on`, catalogless validates each marker and its column
+definitions before ORCA translates the query to DXL. When all catalogless
+inputs and the write policy permit it, the extension includes the marker
+OID in `OptimizerOptions.distributed_tvfs` for this plan. ORCA can then
+use Motions even if this is the only distributed input. It assumes random
+distribution, which can require extra redistribution for a hash join.
+No function metadata changes in the shared optimizer cache.
+
+After optimization the extension replaces marker FunctionScans with
+CataloglessRead in the main plan and subplans. The scan remaps variables
+in ORCA's projections and filters to its tuple slot. Join order, Motions
+and slice assignments stay intact. The same CataloglessWrite wraps
+the planned CTAS source for creation and append. Replicated and partial
+policies use the PostgreSQL planner, as do unsupported ORCA queries.
+
+Direct dispatch is disabled for both planners while planning catalogless
+reads and writes so other hooks see all participating segments.
 The executor checks the identity and role again before dispatch. CREATE and
 DROP reset the plan cache so reanalysis starts from the original SQL tree.
 
@@ -258,8 +274,8 @@ WITH NO DATA and CTAS AS EXECUTE are unsupported.
 
 The extension Makefile lists `catalogless_temp`, `catalogless_security`,
 `catalogless_insert`, `catalogless_subxact`, `catalogless_workfiles`,
-`catalogless_session`, `catalogless_size`, `catalogless_relation` and
-`catalogless_extension`.
+`catalogless_session`, `catalogless_size`, `catalogless_relation`,
+`catalogless_spi`, `catalogless_orca` and `catalogless_extension`.
 Run `make -C gpcontrib/catalogless installcheck` against a cluster with the
 preload configuration. The regression driver installs the extension in its
 test database. Put the matching server's `bin` directory on PATH and install
