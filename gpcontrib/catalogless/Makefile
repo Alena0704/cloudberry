@@ -20,7 +20,7 @@ EXTENSION = catalogless
 DATA = catalogless--1.0.sql
 PGFILEDESC = "catalogless - session-local distributed temporary results"
 PG_CPPFLAGS = -I$(srcdir)/include
-REGRESS = catalogless_temp catalogless_insert catalogless_subxact catalogless_workfiles
+REGRESS = catalogless_temp catalogless_insert catalogless_subxact catalogless_workfiles catalogless_session
 REGRESS_OPTS = --load-extension=catalogless
 
 ifdef USE_PGXS

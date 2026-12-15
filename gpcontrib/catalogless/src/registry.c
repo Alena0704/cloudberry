@@ -427,9 +427,7 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	entry->rowcount = 0;
 	entry->nbatches = 0;
 	entry->end = 0;
-	entry->writer = 0;
-	entry->writer_session = 0;
-	entry->mapped = false;
+	entry->writer = NULL;
 	entry->broken = false;
 	entry->creating = true;
 	entry->writing = false;
@@ -793,7 +791,7 @@ void
 TempResultPublish(TempResultEntry *entry)
 {
 	Assert(entry->writing);
-	Assert(Gp_role == GP_ROLE_DISPATCH || entry->writer > 0);
+	Assert(Gp_role == GP_ROLE_DISPATCH || entry->writer != NULL);
 	entry->nbatches++;
 	entry->creating = false;
 	entry->writing = false;
