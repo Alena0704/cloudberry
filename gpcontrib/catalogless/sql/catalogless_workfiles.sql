@@ -33,22 +33,22 @@ CREATE TEMP TABLE clw WITH (catalogless) AS
 SELECT id FROM generate_series(1,40) id DISTRIBUTED REPLICATED;
 SELECT bool_and(sets = 1 AND files = 1 AND bytes > 0) AS one_set_per_segment
 FROM clw_usage;
-SELECT count(*) = 40 AND sum(id) = 820 AS rows_preserved FROM clw;
+SELECT count(*) = 40 AND sum(id) = 820 AS rows_preserved FROM catalogless.clw;
 SAVEPOINT drop_outer;
 SAVEPOINT drop_inner;
-DROP TABLE clw;
+DROP TABLE catalogless.clw;
 RELEASE drop_inner;
 SELECT bool_and(files = 1) AS nested_drop_still_restorable FROM clw_usage;
 ROLLBACK TO drop_outer;
-SELECT count(*) = 40 AS nested_drop_restored FROM clw;
-DROP TABLE clw;
+SELECT count(*) = 40 AS nested_drop_restored FROM catalogless.clw;
+DROP TABLE catalogless.clw;
 RELEASE drop_outer;
 SELECT count(*) = 0 AS top_release_freed_set FROM clw_usage;
 -- After RELEASE, no savepoint can restore this short-lived replacement.
 SAVEPOINT local_create;
 CREATE TEMP TABLE clw WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED REPLICATED;
 SAVEPOINT local_drop;
-DROP TABLE clw;
+DROP TABLE catalogless.clw;
 RELEASE local_drop;
 DO $$ BEGIN
   IF EXISTS (SELECT FROM clw_usage) THEN
@@ -74,7 +74,7 @@ DO $$ BEGIN
 END $$;
 SELECT bool_and(files = 1 AND bytes > 30000 AND bytes < 32768)
 AS failed_flush_charge_released FROM clw_usage;
-SELECT count(*) = 3 AND sum(length(payload)) = 30000 AS byte_limit_rows_preserved FROM clw;
+SELECT count(*) = 3 AND sum(length(payload)) = 30000 AS byte_limit_rows_preserved FROM catalogless.clw;
 ROLLBACK;
 RESET gp_workfile_limit_per_query;
 
@@ -93,10 +93,10 @@ DO $$ BEGIN
 END $$;
 SELECT bool_and(files = 1 AND bytes > 30000 AND bytes < 32768)
 AS temp_limit_rows_preserved FROM clw_usage;
-DROP TABLE clw;
+DROP TABLE catalogless.clw;
 CREATE TEMP TABLE clw WITH (catalogless) AS
 SELECT repeat('x',30000) AS payload DISTRIBUTED REPLICATED;
-SELECT sum(length(payload)) = 30000 AS drop_released_temp_charge FROM clw;
+SELECT sum(length(payload)) = 30000 AS drop_released_temp_charge FROM catalogless.clw;
 ROLLBACK;
 RESET temp_file_limit;
 -- A failed second CTAS or an aborted DROP must preserve committed charges.
@@ -115,17 +115,17 @@ BEGIN
 END $$;
 RESET temp_file_limit;
 BEGIN;
-DROP TABLE clw_session;
+DROP TABLE catalogless.clw_session;
 ROLLBACK;
 DO $$
 BEGIN
-  IF (SELECT sum(length(payload)) FROM clw_session) IS DISTINCT FROM 20000 OR
+  IF (SELECT sum(length(payload)) FROM catalogless.clw_session) IS DISTINCT FROM 20000 OR
      (SELECT bool_and(files = 1 AND bytes BETWEEN 20000 AND 21000)
         FROM clw_usage) IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'unexpected workfile accounting after rollback';
   END IF;
 END $$;
-DROP TABLE clw_session;
+DROP TABLE catalogless.clw_session;
 SELECT count(*) = 0 AS no_retained_charges FROM clw_usage;
 DROP VIEW clw_usage;
 DROP FUNCTION clw_entries();

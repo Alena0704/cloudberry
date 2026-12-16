@@ -43,19 +43,19 @@ def benchmark(cur, kind, rows, width, repeats):
                 "SELECT * FROM src DISTRIBUTED BY (i)")
     digest = "count(*), sum(i)" + (", sum(octet_length(v))" if width else "")
     expected = (rows, rows * (rows + 1) // 2) + ((rows * width,) if width else ())
-    measure(cur, f"SELECT {digest} FROM r", expected)
+    measure(cur, f"SELECT {digest} FROM catalogless.r", expected)
 
     create = "CREATE TEMP TABLE x WITH (catalogless) AS SELECT"
     expr = "i+0 AS i, j+1 AS j" + (", v" if width else "")
     cases = {
-        "read": (f"SELECT {digest} FROM r", expected),
+        "read": (f"SELECT {digest} FROM catalogless.r", expected),
         "heap": (f"{create} * FROM src DISTRIBUTED BY (i)", rows),
         "expr": (f"{create} {expr} FROM src DISTRIBUTED BY (i)", rows),
-        "copy": (f"{create} * FROM r DISTRIBUTED BY (i)", rows),
+        "copy": (f"{create} * FROM catalogless.r DISTRIBUTED BY (i)", rows),
     }
     if kind == "narrow":
-        cases["count"] = ("SELECT count(*) FROM r", (rows,))
-        cases["whole"] = ("SELECT count(r.*) FROM r", (rows,))
+        cases["count"] = ("SELECT count(*) FROM catalogless.r", (rows,))
+        cases["whole"] = ("SELECT count(r.*) FROM catalogless.r", (rows,))
 
     samples = {key: [] for key in cases}
     order = list(cases)
@@ -65,12 +65,12 @@ def benchmark(cur, kind, rows, width, repeats):
             ms = measure(cur, sql, check)
             if key in ("heap", "expr", "copy"):
                 if not run:
-                    measure(cur, f"SELECT {digest} FROM x", expected)
-                cur.execute("DROP TABLE pg_temp.x")
+                    measure(cur, f"SELECT {digest} FROM catalogless.x", expected)
+                cur.execute("DROP TABLE catalogless.x")
             if run:
                 samples[key].append(ms)
         order = order[1:] + order[:1]
-    cur.execute("DROP TABLE pg_temp.r, pg_temp.src")
+    cur.execute("DROP TABLE catalogless.r, pg_temp.src")
     return samples
 
 

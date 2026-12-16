@@ -91,12 +91,13 @@ catalogless_option(CreateTableAsStmt *stmt)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("catalogless requires TEMP"),
 				 errhint("Use CREATE TEMP TABLE ... WITH (catalogless) AS ...")));
-	if (into->rel->schemaname != NULL &&
-		strcmp(into->rel->schemaname, "pg_temp") != 0 &&
-		!isTempNamespace(LookupExplicitNamespace(into->rel->schemaname, true)))
+	/* Normalize the private CTAS copy before checking for collisions. */
+	if (into->rel->schemaname == NULL)
+		into->rel->schemaname = pstrdup(CATALOGLESS_SCHEMA);
+	else if (strcmp(into->rel->schemaname, CATALOGLESS_SCHEMA) != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
-				 errmsg("catalogless temp tables cannot be created in a named schema")));
+				 errmsg("catalogless temp tables require schema \"%s\"", CATALOGLESS_SCHEMA)));
 	if (into->skipData)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -249,7 +250,7 @@ call_utility(PlannedStmt *stmt, const char *text, bool readOnly,
 		standard_ProcessUtility(stmt, text, readOnly, context, params, env, dest, qc);
 }
 
-/* Never let catalog DDL fall through to a shadowed permanent relation. */
+/* Only DROP TABLE is supported for a catalogless utility target. */
 static void
 check_target(RangeVar *rv)
 {
@@ -262,7 +263,7 @@ check_target(RangeVar *rv)
 /*
  * CREATE chooses a namespace from the destination. RENAME and CREATE
  * INDEX inherit the existing relation's namespace. For both, reject a
- * collision before core can create a second object in pg_temp.
+ * collision before core can create a real relation in the extension schema.
  */
 static void
 check_new_name(RangeVar *rv, const char *newname)
@@ -270,6 +271,9 @@ check_new_name(RangeVar *rv, const char *newname)
 	const char *name = newname ? newname : rv->relname;
 	Oid			nsp;
 
+	/* An ordinary temporary relation lives in a separate namespace. */
+	if (rv->relpersistence == RELPERSISTENCE_TEMP && rv->schemaname == NULL)
+		return;
 	if (!TempResultLookup(name))
 		return;
 	if (newname)
@@ -282,7 +286,7 @@ check_new_name(RangeVar *rv, const char *newname)
 	}
 	else
 		nsp = RangeVarGetCreationNamespace(rv);
-	if (isTempNamespace(nsp))
+	if (OidIsValid(nsp) && nsp == get_namespace_oid(CATALOGLESS_SCHEMA, true))
 		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
 						errmsg("relation \"%s\" already exists", name),
 						errdetail("\"%s\" is a catalogless temp table.", name)));
@@ -301,7 +305,7 @@ check_ctas(CreateTableAsStmt *ctas, bool catalogless)
 		if (ctas->if_not_exists)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("IF NOT EXISTS is not supported for catalogless temp tables")));
-		/* Initialize pg_temp and reject an existing catalog relation. */
+		/* Check the extension schema without initializing pg_temp. */
 		CreateTableAsRelExists(ctas);
 	}
 	check_new_name(ctas->into->rel, NULL);
@@ -463,8 +467,14 @@ check_utility_targets(Node *node)
 			check_target(((ReindexStmt *) node)->relation);
 			break;
 		case T_AlterObjectSchemaStmt:
-			check_target(((AlterObjectSchemaStmt *) node)->relation);
-			break;
+			{
+				AlterObjectSchemaStmt *alter = (AlterObjectSchemaStmt *) node;
+
+				check_target(alter->relation);
+				if (alter->relation && strcmp(alter->newschema, CATALOGLESS_SCHEMA) == 0)
+					check_new_name(makeRangeVar(alter->newschema, alter->relation->relname, -1), NULL);
+				break;
+			}
 		case T_AlterOwnerStmt:
 			check_target(((AlterOwnerStmt *) node)->relation);
 			break;
@@ -522,7 +532,7 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		{
 			TempResultDiscard();
 			if (Gp_role == GP_ROLE_DISPATCH)
-				CdbDispatchCommand("SELECT catalogless.catalogless_discard_internal()",
+				CdbDispatchCommand("SELECT " CATALOGLESS_SCHEMA ".catalogless_discard_internal()",
 								   DF_CANCEL_ON_ERROR | DF_NEED_TWO_PHASE | DF_WITH_SNAPSHOT, NULL);
 		}
 		return;
@@ -569,7 +579,7 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 				remaining = lappend(remaining, lfirst(lc));
 			else
 			{
-				appendStringInfo(&command, "%s catalogless.catalogless_drop_internal(%s, %d)",
+				appendStringInfo(&command, "%s " CATALOGLESS_SCHEMA ".catalogless_drop_internal(%s, %d)",
 								 command.len ? "," : "SELECT", quote_literal_cstr(rv->relname), vid);
 			}
 		}

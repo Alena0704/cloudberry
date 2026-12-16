@@ -66,7 +66,7 @@ CataloglessScanFunction(void)
 	if (!registered)
 	{
 		marker_schema_hash = GetSysCacheHashValue1(NAMESPACENAME,
-												   CStringGetDatum("catalogless"));
+												   CStringGetDatum(CATALOGLESS_SCHEMA));
 		CacheRegisterSyscacheCallback(PROCNAMEARGSNSP, invalidate_marker, (Datum) 0);
 		CacheRegisterSyscacheCallback(NAMESPACENAME, invalidate_marker, (Datum) 0);
 		registered = true;
@@ -78,7 +78,7 @@ CataloglessScanFunction(void)
 	 * inspecting unrelated DDL must not require USAGE on its schema.
 	 * Actual function calls still go through normal parser access checks.
 	 */
-	nsp = get_namespace_oid("catalogless", true);
+	nsp = get_namespace_oid(CATALOGLESS_SCHEMA, true);
 	marker_oid = InvalidOid;
 	if (OidIsValid(nsp))
 	{
@@ -141,9 +141,16 @@ CataloglessRTEEntry(RangeTblEntry *rte)
 	entry = TempResultLookupId(TextDatumGetCString(name->constvalue),
 							   DatumGetInt32(id->constvalue));
 	/*
-	 * A caller can name the SQL marker function directly: reject false
-	 * rowtypes.
+	 * A function written in SQL has a call site. Only the provider's
+	 * synthetic call should become a scan. Ownership and identity checks
+	 * above apply independently of source locations.
 	 */
+	if (func->location >= 0)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("catalogless_scan is internal to the catalogless extension"),
+						errhint("Use FROM %s.%s instead.", CATALOGLESS_SCHEMA,
+								quote_identifier(entry->name))));
+
 	if (rtfunc->funccolcount != entry->tupdesc->natts ||
 		list_length(rtfunc->funccoltypes) != entry->tupdesc->natts ||
 		list_length(rtfunc->funccoltypmods) != entry->tupdesc->natts ||
@@ -195,8 +202,8 @@ resolve_from(ParseState *pstate, const RangeVar *rv, Node **replacement)
 	name->val.sval.type = T_String;
 	name->val.sval.sval = pstrdup(entry->name);
 	name->location = -1;
-	func = makeFuncCall(list_make2(makeString("catalogless"), makeString("catalogless_scan")),
-						list_make2(id, name), COERCE_EXPLICIT_CALL, rv->location);
+	func = makeFuncCall(list_make2(makeString(CATALOGLESS_SCHEMA), makeString("catalogless_scan")),
+						list_make2(id, name), COERCE_EXPLICIT_CALL, -1);
 	rf = makeNode(RangeFunction);
 	rf->alias = rv->alias ? copyObject(rv->alias) : makeAlias(pstrdup(rv->relname), NIL);
 	rf->functions = list_make1(list_make2(func, NIL));

@@ -49,7 +49,7 @@ DECLARE
                   FROM cl_build b LEFT JOIN cl_probe p ON b.id = p.id' || predicate;
   mixed text := 'SELECT count(p.id), count(t.id)
                  FROM (cl_build b LEFT JOIN cl_probe p ON b.id = p.id)
-                 LEFT JOIN cl_small t ON b.id = t.id' || predicate;
+                 LEFT JOIN catalogless.cl_small t ON b.id = t.id' || predicate;
   line text;
   plan text := '';
   matched bigint;
@@ -80,11 +80,11 @@ BEGIN
     END IF;
     EXECUTE 'CREATE TEMP TABLE cl_saved WITH (catalogless) AS ' || source ||
             ' DISTRIBUTED BY (id)';
-    EXECUTE 'SELECT count(matched) FROM cl_saved' INTO matched;
+    EXECUTE 'SELECT count(matched) FROM catalogless.cl_saved' INTO matched;
     IF matched <> 16000 THEN
       RAISE EXCEPTION 'wrong match count after CTAS (%)', matched;
     END IF;
-    DROP TABLE cl_saved;
+    DROP TABLE catalogless.cl_saved;
   END LOOP;
 END $$;
 ROLLBACK;

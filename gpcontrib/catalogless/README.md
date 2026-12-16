@@ -29,9 +29,9 @@ Each result keeps its metadata in memory and its rows in segment workfiles.
 Creating and dropping a result adds no per-table rows to `pg_class`,
 `pg_attribute`, `pg_type` or `pg_depend` on the coordinator or segments.
 This avoids repeated catalog writes and the dead tuples that VACUUM would
-need to clean up. Installing the extension and initializing a temporary
-schema still create catalog objects. The regression tests check catalog
-entries. They do not measure VACUUM time or long-term catalog growth.
+need to clean up. Installing the extension creates the `catalogless`
+schema and its functions once. Creating a result leaves `pg_temp`
+uninitialized if the session has no ordinary temporary objects.
 
 ## Installation
 
@@ -50,24 +50,22 @@ in each database that will use the extension.
 CREATE EXTENSION catalogless;
 ```
 
-## Lifetime
+## Access and lifetime
+
+An administrator must enable creation. The switch `catalogless.enable`
+defaults to `off`. A superuser can set it in the current session or use
+`ALTER DATABASE analytics SET catalogless.enable = on` for new sessions.
+Turning it off leaves existing results accessible.
+
+A role needs `USAGE` on the extension schema (granted to `PUBLIC` at
+installation), `TEMP` on the database and the privileges required by the
+source query. Ordinary CTAS, including `WITH (catalogless=false)`, keeps its
+usual privilege checks.
 
 A catalogless table is a **read-only result**. Supply all its rows in
-`CREATE TEMP TABLE ... WITH (catalogless) AS SELECT ...`. To process
-data in stages, create another result from the previous one. You can also
-use it as the source of an `INSERT` into an ordinary table.
-
-Modification targets use catalog lookup. When a catalogless result is
-the only object called `stage`, `INSERT INTO stage` fails with SQLSTATE
-`42P01`. When `public.stage` is visible, the same statement writes to it.
-The same rule applies to `UPDATE`, `DELETE` and `MERGE`.
-
-A superuser can enable creation with `SET catalogless.enable = on`. Disabling
-creation leaves existing results accessible. A CTAS with `WITH (catalogless)`
-requires the installed extension, the creation switch and permission to
-create temporary tables. These checks also run under `EXPLAIN` and precede
-the check for unsupported `IF NOT EXISTS` or a conflicting name.
-Ordinary CTAS and `WITH (catalogless=false)` follow normal creation rules.
+`CREATE TEMP TABLE catalogless.stage WITH (catalogless) AS SELECT ...`.
+To process data in stages, create another result from the previous one.
+You can also use a result as the source of an `INSERT` into an ordinary table.
 
 As with ordinary temporary tables, the default is **ON COMMIT PRESERVE ROWS**.
 To limit the lifetime to one transaction, specify **ON COMMIT DROP**.
@@ -77,25 +75,25 @@ be filled again after its rows are removed.
 ```sql
 SET catalogless.enable = on;
 
-CREATE TEMP TABLE stage WITH (catalogless) AS
+CREATE TEMP TABLE catalogless.stage WITH (catalogless) AS
 SELECT i AS id FROM generate_series(1, 3) i DISTRIBUTED BY (id);
 
 -- This works in autocommit. The CREATE has already committed.
-SELECT count(*) FROM stage;  -- 3
+SELECT count(*) FROM catalogless.stage;  -- 3
 
 BEGIN;
-CREATE TEMP TABLE next_stage WITH (catalogless) AS
-SELECT id + 3 AS id FROM stage DISTRIBUTED BY (id);
-SELECT * FROM next_stage ORDER BY id;  -- 4, 5, 6
+CREATE TEMP TABLE catalogless.next_stage WITH (catalogless) AS
+SELECT id + 3 AS id FROM catalogless.stage DISTRIBUTED BY (id);
+SELECT * FROM catalogless.next_stage ORDER BY id;  -- 4, 5, 6
 ROLLBACK;
-SELECT count(*) FROM stage;  -- 3
+SELECT count(*) FROM catalogless.stage;  -- 3
 
 BEGIN;
-CREATE TEMP TABLE once_only WITH (catalogless) ON COMMIT DROP AS
-SELECT * FROM stage DISTRIBUTED BY (id);
+CREATE TEMP TABLE catalogless.once_only WITH (catalogless) ON COMMIT DROP AS
+SELECT * FROM catalogless.stage DISTRIBUTED BY (id);
 COMMIT;
 
-DROP TABLE stage;
+DROP TABLE catalogless.stage;
 ```
 
 | Action | After a successful commit |
@@ -121,71 +119,55 @@ objects before reusing a backend for another client.
 
 ## Name resolution and creation
 
-An existing `public.stage` does not prevent creation of a temporary
-`stage`. Creating a catalogless table with `IF NOT EXISTS` is unsupported
-(SQLSTATE `0A000`), including under `EXPLAIN`. A name already taken in
-`pg_temp` raises `42P07`. This also applies when an ordinary table,
-index or sequence would reuse a catalogless name, even with `IF NOT EXISTS`.
-Ordinary objects with no such conflict follow the usual Cloudberry rules.
+**Always use the extension schema to read or drop a result.** Even with
+`search_path = catalogless, public`, a bare `stage` cannot find a session
+result. It follows the usual rules for CTEs and catalog tables.
+`pg_temp.stage` refers only to an ordinary temporary table.
 
-**A visible catalog relation always takes precedence over a catalogless
-result.** The catalog lookup follows `search_path`. Even with
-`pg_temp, public`, a catalog entry for `public.stage` wins over a
-catalogless `stage`. Use `pg_temp.stage` to select the session result.
-Qualify columns with an alias. Three-part column names such as
-`pg_temp.stage.id` are unsupported.
+At creation, `CREATE TEMP TABLE stage WITH (catalogless) AS ...` is
+shorthand for `CREATE TEMP TABLE catalogless.stage WITH (catalogless) AS ...`.
+Other explicit schemas are rejected. The option is required in both forms.
+An existing result or catalog relation in the extension schema causes
+`42P07`. `IF NOT EXISTS` is unsupported (`0A000`), including under `EXPLAIN`.
 
-Suppose `pg_temp.stage` contains 7 and `public.stage` contains 99.
-Each example starts with both tables present.
+Suppose `catalogless.stage` contains 7 and `public.stage` contains 99.
+Each example starts with both present and the default search path.
 
 | Statement | Effect |
 | --- | --- |
+| `SELECT id FROM catalogless.stage` | Reads 7 |
 | `SELECT id FROM stage` | Reads 99 |
-| `SELECT id FROM pg_temp.stage` | Reads 7 |
+| `SELECT id FROM pg_temp.stage` | Fails unless an ordinary temporary table also exists |
 | `INSERT INTO stage VALUES (2)` | Adds 2 to the permanent table |
-| `INSERT INTO public.stage SELECT id FROM pg_temp.stage` | Copies 7 into the permanent table |
+| `INSERT INTO public.stage SELECT id FROM catalogless.stage` | Copies 7 into the permanent table |
 | `DROP TABLE stage` | **Drops the permanent table** |
-| `DROP TABLE pg_temp.stage` | Removes only the session result |
+| `DROP TABLE catalogless.stage` | Removes only the session result |
 
-**A catalogless table has no relation OID.** Both `regclass` and
-`to_regclass()` search the catalogs. Assuming the default search path and
-a catalogless `stage`, the following lookups can differ from `FROM stage`.
+If only the session result exists, `SELECT * FROM stage` fails with
+`42P01`. Use a table alias for column references, for example
+`SELECT s.id FROM catalogless.stage AS s`. Three-part column names
+such as `catalogless.stage.id` are unsupported.
 
-| Expression | With a permanent `public.stage` | With no matching catalog relation |
-| --- | --- | --- |
-| `'stage'::regclass` | OID of `public.stage` | Error `42P01` |
-| `to_regclass('stage')` | OID of `public.stage` | `NULL` |
-| `'pg_temp.stage'::regclass` | Error `42P01` | Error `42P01` |
-| `to_regclass('pg_temp.stage')` | `NULL` | `NULL` |
+**A result has no relation OID.** `to_regclass('catalogless.stage')`
+returns `NULL` for the result. The `regclass` cast, `pg_relation_size`,
+`has_table_privilege` and `gp_dist_random` all require catalog relations.
+If another session creates an actual relation in the extension schema,
+catalog lookup takes precedence. Reserve the schema for the extension.
 
-This also applies to `pg_relation_size('stage')` and
-`has_table_privilege('stage', 'SELECT')`. Both consult `public.stage` in the
-example above and report a missing relation if there is no catalog match.
-A privilege check on that name says nothing about the catalogless table.
-The extension checks ownership when a query accesses a catalogless result.
+Only the coordinator resolves session results. It checks ownership
+and dispatches a plan to read the files on the segments. SQL issued by
+a function on a segment through SPI uses ordinary catalog lookup.
+Pass the required values from the outer query to the function.
 
-**SQL parsed on a segment.** Only the coordinator resolves catalogless
-names. A dispatched plan reads the intended result on the segments.
-A function running on a segment that issues its own SQL through SPI
-uses ordinary catalog lookup. If the catalogless table `stage` contains
-7 and a replicated `public.stage` contains 99, `SELECT i FROM stage`
-inside that function can return 99 or fail. This also applies to saved
-SPI plans. Pass the values from the outer query to the function. Qualify
-ordinary tables explicitly in segment-side SQL, including write targets.
+Modification targets use catalog lookup. `INSERT`, `UPDATE`, `DELETE`
+and `MERGE` cannot write to a result. Row locks on results are rejected.
+In a join, use `FOR UPDATE OF h` to lock only the ordinary table aliased
+as `h`. The internal `catalogless_scan` function is reserved for the parser.
 
-`gp_dist_random` always requires a catalog relation. A missing catalog
-name raises `42P01`. Use `FROM pg_temp.stage` to read a session result.
-
-A row lock on a named catalogless table fails during analysis, including
-inside a CTE or an INSERT source. In a join, use `FOR UPDATE OF h` to lock
-only the ordinary table aliased as `h`. An explicit call to the internal
-`catalogless_scan` function follows ordinary function semantics. An
-implicit `FOR UPDATE` on such a call acquires no row lock.
-
-To export rows, use `COPY (SELECT * FROM stage) TO STDOUT`. Direct
-`COPY stage`, indexes, statistics, `WITH NO DATA` and `CREATE TABLE AS EXECUTE`
-are unsupported. Stored definitions such as views, rules, policies and
-SQL-standard function bodies cannot reference a session result.
+To export rows, use `COPY (SELECT * FROM catalogless.stage) TO STDOUT`.
+Direct `COPY catalogless.stage`, indexes, statistics, `WITH NO DATA` and
+`CREATE TABLE AS EXECUTE` are unsupported. Stored definitions such as views,
+rules, policies and SQL-standard function bodies cannot reference a result.
 
 ## Storage and visibility
 
@@ -264,11 +246,11 @@ On a cluster built with ORCA, compare these two plans in the same session.
 ```sql
 SET optimizer = on;
 SET catalogless.enable = on;
-CREATE TEMP TABLE co_example WITH (catalogless) AS
+CREATE TEMP TABLE catalogless.co_example WITH (catalogless) AS
 SELECT i FROM generate_series(1, 120) i DISTRIBUTED BY (i);
-EXPLAIN (COSTS OFF) SELECT count(*) FROM co_example;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM catalogless.co_example;
 EXPLAIN (COSTS OFF) SELECT 1;
-DROP TABLE co_example;
+DROP TABLE catalogless.co_example;
 ```
 
 The first plan shows `Optimizer: Postgres query optimizer` and
@@ -286,11 +268,12 @@ uses this set to count the producers of a runtime filter.
    relations, then looks up the name in the catalog. A catalog miss
    invokes providers in reverse registration order. A valid OID goes
    directly to the table open code. Errors opening that table or checking
-   privileges never redirect a query to the session result.
+   privileges never redirect a query to the session result. Only names
+   explicitly qualified with `catalogless` enter the registry lookup.
 
 2. **Describe the columns.** For a match, `resolveFrom` supplies a new
-   `RangeFunction`. For example, `FROM stage AS s` with a single integer
-   column can become
+   `RangeFunction`. For example, the internal representation of
+   `FROM catalogless.stage AS s` with one integer column resembles
    `FROM catalogless.catalogless_scan(42, 'stage') AS s(id integer)`.
    The virtual ID identifies the result even if the name is reused. The
    original SQL tree stays intact for reanalysis. The extension caches
@@ -321,10 +304,11 @@ result with the same virtual ID and name. The planner replaces the call
 with a custom scan before the function body can check it.
 
 A prepared statement may have resolved a name before a catalog table
-existed. The coordinator records the `RELNAMENSP` hashes of potential
-matches in a fixed-size bitmap. A matching invalidation resets cached plans
-so the next execution resolves the name again. A hash collision can cause
-an extra reset. Changes to the session registry also reset cached plans.
+existed. The coordinator records the `RELNAMENSP` hash of each referenced
+name in the extension schema in a fixed-size bitmap. A matching
+invalidation resets cached plans so the next execution resolves the name
+again. A hash collision can cause an extra reset. Changes to the session
+registry also reset cached plans.
 
 ## Regression tests
 

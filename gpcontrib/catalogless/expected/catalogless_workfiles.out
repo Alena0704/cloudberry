@@ -36,7 +36,7 @@ FROM clw_usage;
  t
 (1 row)
 
-SELECT count(*) = 40 AND sum(id) = 820 AS rows_preserved FROM clw;
+SELECT count(*) = 40 AND sum(id) = 820 AS rows_preserved FROM catalogless.clw;
  rows_preserved 
 ----------------
  t
@@ -44,7 +44,7 @@ SELECT count(*) = 40 AND sum(id) = 820 AS rows_preserved FROM clw;
 
 SAVEPOINT drop_outer;
 SAVEPOINT drop_inner;
-DROP TABLE clw;
+DROP TABLE catalogless.clw;
 RELEASE drop_inner;
 SELECT bool_and(files = 1) AS nested_drop_still_restorable FROM clw_usage;
  nested_drop_still_restorable 
@@ -53,13 +53,13 @@ SELECT bool_and(files = 1) AS nested_drop_still_restorable FROM clw_usage;
 (1 row)
 
 ROLLBACK TO drop_outer;
-SELECT count(*) = 40 AS nested_drop_restored FROM clw;
+SELECT count(*) = 40 AS nested_drop_restored FROM catalogless.clw;
  nested_drop_restored 
 ----------------------
  t
 (1 row)
 
-DROP TABLE clw;
+DROP TABLE catalogless.clw;
 RELEASE drop_outer;
 SELECT count(*) = 0 AS top_release_freed_set FROM clw_usage;
  top_release_freed_set 
@@ -71,7 +71,7 @@ SELECT count(*) = 0 AS top_release_freed_set FROM clw_usage;
 SAVEPOINT local_create;
 CREATE TEMP TABLE clw WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED REPLICATED;
 SAVEPOINT local_drop;
-DROP TABLE clw;
+DROP TABLE catalogless.clw;
 RELEASE local_drop;
 DO $$ BEGIN
   IF EXISTS (SELECT FROM clw_usage) THEN
@@ -102,7 +102,7 @@ AS failed_flush_charge_released FROM clw_usage;
  t
 (1 row)
 
-SELECT count(*) = 3 AND sum(length(payload)) = 30000 AS byte_limit_rows_preserved FROM clw;
+SELECT count(*) = 3 AND sum(length(payload)) = 30000 AS byte_limit_rows_preserved FROM catalogless.clw;
  byte_limit_rows_preserved 
 ---------------------------
  t
@@ -131,10 +131,10 @@ AS temp_limit_rows_preserved FROM clw_usage;
  t
 (1 row)
 
-DROP TABLE clw;
+DROP TABLE catalogless.clw;
 CREATE TEMP TABLE clw WITH (catalogless) AS
 SELECT repeat('x',30000) AS payload DISTRIBUTED REPLICATED;
-SELECT sum(length(payload)) = 30000 AS drop_released_temp_charge FROM clw;
+SELECT sum(length(payload)) = 30000 AS drop_released_temp_charge FROM catalogless.clw;
  drop_released_temp_charge 
 ---------------------------
  t
@@ -159,17 +159,17 @@ END $$;
 NOTICE:  committed temp file charge enforced
 RESET temp_file_limit;
 BEGIN;
-DROP TABLE clw_session;
+DROP TABLE catalogless.clw_session;
 ROLLBACK;
 DO $$
 BEGIN
-  IF (SELECT sum(length(payload)) FROM clw_session) IS DISTINCT FROM 20000 OR
+  IF (SELECT sum(length(payload)) FROM catalogless.clw_session) IS DISTINCT FROM 20000 OR
      (SELECT bool_and(files = 1 AND bytes BETWEEN 20000 AND 21000)
         FROM clw_usage) IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'unexpected workfile accounting after rollback';
   END IF;
 END $$;
-DROP TABLE clw_session;
+DROP TABLE catalogless.clw_session;
 SELECT count(*) = 0 AS no_retained_charges FROM clw_usage;
  no_retained_charges 
 ---------------------

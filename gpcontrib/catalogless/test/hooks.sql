@@ -30,21 +30,21 @@ DO $$
 BEGIN
   INSERT INTO pr_read VALUES (42);
   IF (SELECT array_agg(i ORDER BY i) FROM pr_read) IS DISTINCT FROM ARRAY[42,99]
-     OR (SELECT array_agg(i) FROM pg_temp.pr_read) IS DISTINCT FROM ARRAY[7]
+     OR (SELECT array_agg(i) FROM catalogless.pr_read) IS DISTINCT FROM ARRAY[7]
      OR (SELECT array_agg(i ORDER BY i) FROM pr_shared) IS DISTINCT FROM ARRAY[42,99] THEN
     RAISE EXCEPTION 'a provider overrode a catalog table';
   END IF;
   DROP TABLE public.pr_read;
-  IF (SELECT array_agg(i) FROM pr_read) IS DISTINCT FROM ARRAY[7] THEN
+  IF (SELECT array_agg(i) FROM catalogless.pr_read) IS DISTINCT FROM ARRAY[7] THEN
     RAISE EXCEPTION 'missing catalogless fallback';
   END IF;
   BEGIN
-    DELETE FROM pr_read;
+    DELETE FROM catalogless.pr_read;
     RAISE EXCEPTION 'a provider accepted DELETE';
   EXCEPTION WHEN undefined_table THEN NULL;
   END;
   BEGIN
-    PERFORM * FROM pr_read FOR SHARE;
+    PERFORM * FROM catalogless.pr_read FOR SHARE;
     RAISE EXCEPTION 'a second provider bypassed the row lock check';
   EXCEPTION WHEN feature_not_supported THEN
     IF SQLERRM NOT LIKE '%catalogless temp table%' THEN RAISE; END IF;

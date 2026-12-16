@@ -34,87 +34,87 @@ SELECT (SELECT count(*) FROM pg_class) AS c,
 CREATE TEMP TABLE cl_result WITH (catalogless) AS
   SELECT * FROM cl_heap DISTRIBUTED BY (id);
 SELECT count(*) = 10000 AS rows_ok, sum(id) = 50005000 AS sum_ok
-FROM cl_result;
+FROM catalogless.cl_result;
 SELECT (SELECT count(*) FROM pg_class) = :before_c AS class_unchanged,
        (SELECT count(*) FROM pg_attribute) = :before_a AS attributes_unchanged,
        (SELECT count(*) FROM pg_type) = :before_t AS types_unchanged,
        (SELECT count(*) FROM pg_depend) = :before_d AS dependencies_unchanged;
 SELECT count(*) = 0 AS no_segment_catalog_rows
   FROM gp_dist_random('pg_class') WHERE relname = 'cl_result';
-SELECT count(*) = 10000 AS join_ok FROM cl_result JOIN cl_heap USING (id);
-SELECT count(*) = 10000 AS self_join_ok FROM cl_result a JOIN cl_result b USING (id);
+SELECT count(*) = 10000 AS join_ok FROM catalogless.cl_result JOIN cl_heap USING (id);
+SELECT count(*) = 10000 AS self_join_ok FROM catalogless.cl_result a JOIN catalogless.cl_result b USING (id);
 -- Correlated predicates must be evaluated after collecting all segments.
 SELECT count(*) = 0 AS correlated_ok FROM (
-  SELECT a.k, (SELECT count(*) FROM cl_result b WHERE b.k=a.k) AS n
-  FROM (SELECT DISTINCT k FROM cl_result) a
+  SELECT a.k, (SELECT count(*) FROM catalogless.cl_result b WHERE b.k=a.k) AS n
+  FROM (SELECT DISTINCT k FROM catalogless.cl_result) a
   EXCEPT
   SELECT k, count(*) FROM cl_heap GROUP BY k
 ) differences;
 SELECT count(*) = 0 AS lateral_ok FROM (
-  SELECT a.k, b.n FROM (SELECT DISTINCT k FROM cl_result) a
-    CROSS JOIN LATERAL (SELECT count(*) AS n FROM cl_result b WHERE b.k=a.k) b
+  SELECT a.k, b.n FROM (SELECT DISTINCT k FROM catalogless.cl_result) a
+    CROSS JOIN LATERAL (SELECT count(*) AS n FROM catalogless.cl_result b WHERE b.k=a.k) b
   EXCEPT
   SELECT k, count(*) FROM cl_heap GROUP BY k
 ) differences;
 CREATE TEMP TABLE cl_same WITH (catalogless) AS
-  SELECT * FROM cl_result DISTRIBUTED BY (id);
-SELECT count(*) = 10000 AS colocated_ctas_ok FROM cl_same;
+  SELECT * FROM catalogless.cl_result DISTRIBUTED BY (id);
+SELECT count(*) = 10000 AS colocated_ctas_ok FROM catalogless.cl_same;
 CREATE TEMP TABLE cl_random WITH (catalogless) AS
-  SELECT * FROM cl_result DISTRIBUTED RANDOMLY;
+  SELECT * FROM catalogless.cl_result DISTRIBUTED RANDOMLY;
 CREATE TEMP TABLE cl_replicated WITH (catalogless) AS
-  SELECT * FROM cl_result WHERE id <= 100 DISTRIBUTED REPLICATED;
-SELECT count(*) = 10000 AS random_ok FROM cl_random;
-SELECT count(*) = 100 AS replicated_ok FROM cl_replicated;
+  SELECT * FROM catalogless.cl_result WHERE id <= 100 DISTRIBUTED REPLICATED;
+SELECT count(*) = 10000 AS random_ok FROM catalogless.cl_random;
+SELECT count(*) = 100 AS replicated_ok FROM catalogless.cl_replicated;
 SELECT count(*) = 100 AS replicated_join_ok
-  FROM cl_result JOIN cl_replicated USING (id);
+  FROM catalogless.cl_result JOIN catalogless.cl_replicated USING (id);
 WITH cl_result AS (SELECT 42 AS id) SELECT * FROM cl_result;
-SELECT count(*) = 10000 AS qualified_ok FROM pg_temp.cl_result;
-SELECT row_to_json(t) FROM cl_replicated t WHERE id=1;
-PREPARE cl_read AS SELECT count(*) FROM cl_result;
+SELECT count(*) = 10000 AS qualified_ok FROM catalogless.cl_result;
+SELECT row_to_json(t) FROM catalogless.cl_replicated t WHERE id=1;
+PREPARE cl_read AS SELECT count(*) FROM catalogless.cl_result;
 EXECUTE cl_read;
-DECLARE cl_cursor CURSOR FOR SELECT id FROM cl_result ORDER BY id;
+DECLARE cl_cursor CURSOR FOR SELECT id FROM catalogless.cl_result ORDER BY id;
 FETCH 3 FROM cl_cursor;
 CLOSE cl_cursor;
-DROP TABLE cl_result;
+DROP TABLE catalogless.cl_result;
 CREATE TEMP TABLE cl_result WITH (catalogless) ON COMMIT DROP AS SELECT 7 AS id DISTRIBUTED BY (id);
 EXECUTE cl_read;
 DEALLOCATE cl_read;
 COMMIT;
-SELECT * FROM cl_result;
+SELECT * FROM catalogless.cl_result;
 
 -- Protect the files while a cursor holds a result, including before FETCH.
 BEGIN;
 CREATE TEMP TABLE cl_pinned WITH (catalogless) AS
 SELECT g AS id FROM generate_series(1,6) g DISTRIBUTED BY (id);
-DECLARE cl_pin_a CURSOR FOR SELECT sum(id) FROM cl_pinned;
-DECLARE cl_pin_b CURSOR FOR SELECT id FROM cl_pinned ORDER BY id;
+DECLARE cl_pin_a CURSOR FOR SELECT sum(id) FROM catalogless.cl_pinned;
+DECLARE cl_pin_b CURSOR FOR SELECT id FROM catalogless.cl_pinned ORDER BY id;
 -- The savepoint lets the test recover from active-reader protection.
 SAVEPOINT pinned;
-DROP TABLE cl_pinned;
+DROP TABLE catalogless.cl_pinned;
 ROLLBACK TO pinned;
 FETCH ALL FROM cl_pin_a;
 CLOSE cl_pin_a;
 FETCH 2 FROM cl_pin_b;
-DROP TABLE cl_pinned;
+DROP TABLE catalogless.cl_pinned;
 ROLLBACK TO pinned;
 MOVE ALL IN cl_pin_b;
 CLOSE cl_pin_b;
 RELEASE pinned;
-DROP TABLE cl_pinned;
+DROP TABLE catalogless.cl_pinned;
 CREATE TEMP TABLE cl_pinned WITH (catalogless) AS SELECT 7 AS id DISTRIBUTED BY (id);
-SELECT * FROM cl_pinned;
-DROP TABLE cl_pinned;
+SELECT * FROM catalogless.cl_pinned;
+DROP TABLE catalogless.cl_pinned;
 COMMIT;
 
 -- A failed scan/aborted cursor must release its references before a later DROP.
 BEGIN;
 CREATE TEMP TABLE cl_failed_scan WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED BY (id);
 SAVEPOINT scan_error;
-DECLARE cl_error_cursor CURSOR FOR SELECT 1 / (id - id) FROM cl_failed_scan;
+DECLARE cl_error_cursor CURSOR FOR SELECT 1 / (id - id) FROM catalogless.cl_failed_scan;
 FETCH ALL FROM cl_error_cursor;
 ROLLBACK TO scan_error;
 RELEASE scan_error;
-DROP TABLE cl_failed_scan;
+DROP TABLE catalogless.cl_failed_scan;
 COMMIT;
 
 -- Dispatch QD-resolved identities even for a result using only one segment.
@@ -125,12 +125,12 @@ SELECT gp_debug_set_create_table_default_numsegments(1);
 CREATE TEMP TABLE cl_partial WITH (catalogless) AS
 SELECT g AS id FROM generate_series(1,11) g DISTRIBUTED BY (id);
 SELECT gp_debug_reset_create_table_default_numsegments();
-SELECT count(*) = 11 AS partial_policy_ok FROM cl_partial;
+SELECT count(*) = 11 AS partial_policy_ok FROM catalogless.cl_partial;
 CREATE TEMP TABLE cl_drop_heap(id int) DISTRIBUTED BY (id);
 -- Repeated catalogless targets and mixed catalog/catalogless DROP are valid.
-DROP TABLE cl_partial, cl_partial, cl_drop_heap;
+DROP TABLE catalogless.cl_partial, catalogless.cl_partial, cl_drop_heap;
 CREATE TEMP TABLE cl_partial WITH (catalogless) AS SELECT 12 AS id DISTRIBUTED BY (id);
-DROP TABLE IF EXISTS cl_missing, cl_partial;
+DROP TABLE IF EXISTS cl_missing, catalogless.cl_partial;
 ROLLBACK;
 
 -- Result values own their TOAST data, independently of the source relation.
@@ -145,9 +145,9 @@ SELECT * FROM cl_toast_source DISTRIBUTED BY (id);
 TRUNCATE cl_toast_source;
 SELECT count(*) = 10 AS toast_count_ok,
        min(length(payload)) = 64000 AS toast_length_ok,
-       count(DISTINCT md5(payload)) = 1 AS toast_checksum_ok FROM cl_toast;
+       count(DISTINCT md5(payload)) = 1 AS toast_checksum_ok FROM catalogless.cl_toast;
 ROLLBACK;
-SELECT * FROM cl_toast;
+SELECT * FROM catalogless.cl_toast;
 
 -- Validate CTAS metadata before creating files or registry entries.
 BEGIN;
@@ -162,22 +162,22 @@ ROLLBACK TO validation;
 RELEASE validation;
 CREATE TEMP TABLE cl_readonly WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
 SAVEPOINT dml;
-INSERT INTO cl_readonly VALUES (2);
+INSERT INTO catalogless.cl_readonly VALUES (2);
 ROLLBACK TO dml;
-UPDATE cl_readonly SET id=2;
+UPDATE catalogless.cl_readonly SET id=2;
 ROLLBACK TO dml;
-DELETE FROM cl_readonly;
+DELETE FROM catalogless.cl_readonly;
 ROLLBACK TO dml;
-TRUNCATE cl_readonly;
+TRUNCATE catalogless.cl_readonly;
 ROLLBACK TO dml;
-CREATE INDEX ON cl_readonly(id);
+CREATE INDEX ON catalogless.cl_readonly(id);
 ROLLBACK TO dml;
-CREATE TEMP VIEW cl_view AS SELECT * FROM cl_readonly;
+CREATE TEMP VIEW cl_view AS SELECT * FROM catalogless.cl_readonly;
 ROLLBACK TO dml;
-SELECT * FROM cl_readonly FOR UPDATE;
+SELECT * FROM catalogless.cl_readonly FOR UPDATE;
 ROLLBACK TO dml;
 RELEASE dml;
-SELECT * FROM cl_readonly;
+SELECT * FROM catalogless.cl_readonly;
 ROLLBACK;
 -- Types without catalog dependencies must be rejected before they can dangle.
 BEGIN;

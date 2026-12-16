@@ -40,11 +40,11 @@ CREATE TEMP TABLE cr_defaults WITH (catalogless) AS
 SELECT * FROM cr_expected DISTRIBUTED BY (id);
 DO $$
 BEGIN
-  IF (SELECT count(*) FROM cr_result r JOIN cr_expected e USING (id)
+  IF (SELECT count(*) FROM catalogless.cr_result r JOIN cr_expected e USING (id)
       WHERE md5(r.payload) = e.digest) <> 10 THEN
     RAISE EXCEPTION 'catalogless result did not retain its TOAST values';
   END IF;
-  IF (SELECT count(*) FROM cr_projected p JOIN cr_defaults d USING (id)
+  IF (SELECT count(*) FROM catalogless.cr_projected p JOIN catalogless.cr_defaults d USING (id)
       WHERE md5(p.payload) = d.digest AND p.n = id+1 AND d.added = 73) <> 10 THEN
     RAISE EXCEPTION 'catalogless writer lost an external or missing attribute';
   END IF;
@@ -53,13 +53,13 @@ END $$;
 -- Greenplum rejects FETCH BACKWARD globally. CataloglessRead must nevertheless
 -- advertise its actual executor capabilities (forward-only) to the planner.
 
-PREPARE cr_prepared AS SELECT count(*) FROM cr_result;
+PREPARE cr_prepared AS SELECT count(*) FROM catalogless.cr_result;
 EXECUTE cr_prepared;
 SET LOCAL ROLE regress_catalogless_user;
 DO $$
 BEGIN
   BEGIN
-    PERFORM count(*) FROM cr_result;
+    PERFORM count(*) FROM catalogless.cr_result;
     RAISE EXCEPTION 'reading another role''s result was allowed';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
@@ -69,12 +69,12 @@ BEGIN
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
   BEGIN
-    INSERT INTO cr_result VALUES (11, 'not owner');
+    INSERT INTO catalogless.cr_result VALUES (11, 'not owner');
     RAISE EXCEPTION 'inserting into another role''s result was allowed';
   EXCEPTION WHEN undefined_table THEN NULL;
   END;
   BEGIN
-    EXECUTE 'DROP TABLE cr_result';
+    EXECUTE 'DROP TABLE catalogless.cr_result';
     RAISE EXCEPTION 'dropping another role''s result was allowed';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
@@ -84,12 +84,43 @@ DEALLOCATE cr_prepared;
 
 -- Inspecting unrelated DDL does not require marker schema access.
 SAVEPOINT schema_acl;
+SET LOCAL ROLE regress_catalogless_user;
+CREATE TEMP TABLE catalogless.cr_private_result WITH (catalogless) AS
+  SELECT 1 AS id DISTRIBUTED BY (id);
+PREPARE cr_access AS SELECT * FROM catalogless.cr_private_result;
+EXECUTE cr_access;
+RESET ROLE;
 REVOKE USAGE ON SCHEMA catalogless FROM PUBLIC;
 CREATE SCHEMA cr_private;
 SET LOCAL ROLE regress_catalogless_user;
 CREATE TEMP VIEW cr_unrelated AS SELECT lower('ABC') AS v;
 DO $$
 BEGIN
+  BEGIN
+    CREATE TEMP TABLE catalogless.cr_denied WITH (catalogless) AS SELECT 1 AS id;
+    RAISE EXCEPTION 'creation without USAGE was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    EXPLAIN CREATE TEMP TABLE cr_denied WITH (catalogless) AS SELECT 1 AS id;
+    RAISE EXCEPTION 'EXPLAIN without USAGE was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    EXECUTE 'EXECUTE cr_access';
+    RAISE EXCEPTION 'prepared statement bypassed revoked USAGE';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM * FROM catalogless.cr_private_result;
+    RAISE EXCEPTION 'reading without USAGE was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    DROP TABLE catalogless.cr_private_result;
+    RAISE EXCEPTION 'DROP without USAGE was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
   BEGIN
     PERFORM * FROM cr_private.cr_result;
     RAISE EXCEPTION 'schema access check was skipped';
@@ -102,6 +133,7 @@ BEGIN
   END;
 END $$;
 RESET ROLE;
+DEALLOCATE cr_access;
 ROLLBACK TO schema_acl;
 RELEASE schema_acl;
 -- Check TEMP privilege even when the session already has a temp namespace.
@@ -180,28 +212,28 @@ DECLARE
 BEGIN
   FOREACH query IN ARRAY ARRAY[
     -- Forward JOIN reference, as in the SQLancer finding.
-    'SELECT 1 FROM %1$s0 FULL JOIN %1$s1 ON %1$s2.id = %1$s1.id FULL JOIN %1$s2 ON true',
+    'SELECT 1 FROM %2$s.%1$s0 FULL JOIN %2$s.%1$s1 ON %1$s2.id = %1$s1.id FULL JOIN %2$s.%1$s2 ON true',
     -- The real name is hidden by an alias.
-    'SELECT %1$s0.id FROM %1$s0 AS a',
+    'SELECT %1$s0.id FROM %2$s.%1$s0 AS a',
     -- A comma-separated FROM item is outside the JOIN condition's scope.
-    'SELECT 1 FROM %1$s0, %1$s1 JOIN %1$s2 ON %1$s0.id = %1$s2.id',
+    'SELECT 1 FROM %2$s.%1$s0, %2$s.%1$s1 JOIN %2$s.%1$s2 ON %1$s0.id = %1$s2.id',
     -- Search parent parse states when producing the alias hint.
-    'SELECT (SELECT %1$s0.id) FROM %1$s0 AS a',
-    -- A CTE of the same name must take precedence over the registry.
+    'SELECT (SELECT %1$s0.id) FROM %2$s.%1$s0 AS a',
+    -- An unqualified name references the CTE in both cases.
     'WITH %1$s0 AS (SELECT 1 AS id) SELECT %1$s0.id FROM %1$s0 AS a',
-    -- Three-part column references are unsupported even with pg_temp.
-    'SELECT pg_temp.%1$s0.id FROM pg_temp.%1$s0 AS a'
+    -- An alias hides the original relation name.
+    'SELECT %2$s.%1$s0.id FROM %2$s.%1$s0 AS a'
   ] LOOP
     heap_state := NULL;
     result_state := NULL;
     BEGIN
-      EXECUTE format(query, 'scope_heap');
+      EXECUTE format(query, 'scope_heap', 'pg_temp');
     EXCEPTION WHEN OTHERS THEN
       GET STACKED DIAGNOSTICS heap_state = RETURNED_SQLSTATE,
         heap_message = MESSAGE_TEXT, heap_hint = PG_EXCEPTION_HINT;
     END;
     BEGIN
-      EXECUTE format(query, 'scope_result');
+      EXECUTE format(query, 'scope_result', 'catalogless');
     EXCEPTION WHEN OTHERS THEN
       GET STACKED DIAGNOSTICS result_state = RETURNED_SQLSTATE,
         result_message = MESSAGE_TEXT, result_hint = PG_EXCEPTION_HINT;
@@ -225,9 +257,9 @@ DECLARE
   query text;
 BEGIN
   FOREACH query IN ARRAY ARRAY[
-    'UPDATE scope_result0 SET id = 2',
-    'TRUNCATE scope_result0',
-    'CREATE INDEX scope_result_idx ON scope_result0(id)'
+    'UPDATE catalogless.scope_result0 SET id = 2',
+    'TRUNCATE catalogless.scope_result0',
+    'CREATE INDEX scope_result_idx ON catalogless.scope_result0(id)'
   ] LOOP
     BEGIN
       EXECUTE query;
@@ -239,7 +271,7 @@ BEGIN
         IF query LIKE 'UPDATE %' THEN RAISE; END IF;
     END;
   END LOOP;
-  IF (SELECT count(*) FROM scope_result0) <> 1 THEN
+  IF (SELECT count(*) FROM catalogless.scope_result0) <> 1 THEN
     RAISE EXCEPTION 'scope diagnostics changed the result';
   END IF;
 END $$;

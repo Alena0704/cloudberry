@@ -21,15 +21,40 @@ INSERT INTO public.cr_stage VALUES (1, 0);
 CREATE TEMP TABLE cr_stage WITH (catalogless) AS
   SELECT 1 AS i, 7 AS x DISTRIBUTED BY (i);
 
--- The catalog table wins, including for gp_dist_random and views.
+-- An explicit qualifier is mandatory, even on the search path.
+SET LOCAL search_path = catalogless, public;
+CREATE TEMP TABLE catalogless.cr_only WITH (catalogless) AS
+  SELECT 41 AS i DISTRIBUTED BY (i);
+SELECT pg_my_temp_schema() = 0 AS no_temp_namespace;
+SELECT i FROM catalogless.cr_only;
+SAVEPOINT qualified;
+SELECT * FROM cr_only;
+ROLLBACK TO qualified;
+SELECT * FROM pg_temp.cr_only;
+ROLLBACK TO qualified;
+DROP TABLE cr_only;
+ROLLBACK TO qualified;
+DROP TABLE pg_temp.cr_only;
+ROLLBACK TO qualified;
+CREATE TEMP TABLE pg_temp.cr_wrong WITH (catalogless) AS SELECT 1 AS i;
+ROLLBACK TO qualified;
+CREATE TEMP TABLE public.cr_wrong WITH (catalogless) AS SELECT 1 AS i;
+ROLLBACK TO qualified;
+RELEASE qualified;
+WITH cr_only AS (SELECT 1 AS i)
+SELECT a.i, b.i FROM cr_only a CROSS JOIN catalogless.cr_only b;
+DROP TABLE catalogless.cr_only;
+RESET search_path;
+
+-- Ordinary names retain catalog semantics, including gp_dist_random and views.
 SAVEPOINT names;
 SELECT x FROM cr_stage;
-SELECT x FROM pg_temp.cr_stage;
+SELECT x FROM catalogless.cr_stage;
 SELECT x FROM gp_dist_random('cr_stage');
 CREATE VIEW cr_hidden AS SELECT x FROM gp_dist_random('cr_stage');
 SELECT x FROM cr_hidden;
 ROLLBACK TO names;
-SELECT x FROM gp_dist_random('pg_temp.cr_stage');
+SELECT x FROM gp_dist_random('catalogless.cr_stage');
 ROLLBACK TO names;
 SELECT x FROM gp_dist_random('public.cr_stage');
 SELECT 'cr_stage'::regclass = 'public.cr_stage'::regclass AS same_oid;
@@ -44,25 +69,31 @@ RELEASE names;
 -- Reject locks on named sources at every query level.
 SAVEPOINT locks;
 WITH locked AS (
-  SELECT * FROM pg_temp.cr_stage FOR UPDATE
+  SELECT * FROM catalogless.cr_stage FOR UPDATE
 ) SELECT * FROM locked;
 ROLLBACK TO locks;
-INSERT INTO public.cr_stage SELECT * FROM pg_temp.cr_stage FOR SHARE;
+INSERT INTO public.cr_stage SELECT * FROM catalogless.cr_stage FOR SHARE;
 ROLLBACK TO locks;
-INSERT INTO public.cr_stage SELECT * FROM pg_temp.cr_stage FOR NO KEY UPDATE;
+INSERT INTO public.cr_stage SELECT * FROM catalogless.cr_stage FOR NO KEY UPDATE;
 ROLLBACK TO locks;
-SELECT * FROM (SELECT * FROM pg_temp.cr_stage FOR KEY SHARE) sub;
+SELECT * FROM (SELECT * FROM catalogless.cr_stage FOR KEY SHARE) sub;
 ROLLBACK TO locks;
 PREPARE cr_lock(int) AS INSERT INTO public.cr_stage
-  SELECT * FROM pg_temp.cr_stage WHERE i = $1 FOR UPDATE;
+  SELECT * FROM catalogless.cr_stage WHERE i = $1 FOR UPDATE;
 ROLLBACK TO locks;
 RELEASE locks;
 
--- A direct call to the internal function follows core's function rules.
+-- Even a correct virtual ID and row type are not a public scan API.
+SAVEPOINT marker;
 SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') f(i int, x int) FOR SHARE;
+ROLLBACK TO marker;
+SET LOCAL search_path = catalogless, public;
+SELECT * FROM catalogless_scan(1, 'cr_stage') f(i int, x int);
+ROLLBACK TO marker;
+RELEASE marker;
 -- Ordinary functions stay usable. A lock on h does not apply to s.
 SELECT i FROM generate_series(1, 1) g(i) FOR SHARE;
-SELECT s.x FROM public.cr_stage h JOIN pg_temp.cr_stage s ON h.i = s.i FOR UPDATE OF h;
+SELECT s.x FROM public.cr_stage h JOIN catalogless.cr_stage s ON h.i = s.i FOR UPDATE OF h;
 
 -- The CTE hides the source name, but cannot be the modification target.
 SAVEPOINT shadow;
@@ -73,26 +104,26 @@ ROLLBACK TO shadow;
 RELEASE shadow;
 SELECT * FROM cr_stage ORDER BY i;
 WITH cr_stage AS (SELECT 3 AS i)
-SELECT r.a, r.b, c.i FROM pg_temp.cr_stage r(a, b)
+SELECT r.a, r.b, c.i FROM catalogless.cr_stage r(a, b)
 JOIN LATERAL (SELECT i FROM cr_stage WHERE i > r.a) c ON true ORDER BY r.a;
 
 -- The explicit schema identifies which side must use the session result.
-MERGE INTO cr_stage t USING pg_temp.cr_stage s ON t.i = s.i
+MERGE INTO cr_stage t USING catalogless.cr_stage s ON t.i = s.i
   WHEN MATCHED THEN UPDATE SET x = s.x
   WHEN NOT MATCHED THEN INSERT (i, x) VALUES (s.i, s.x);
 SELECT * FROM public.cr_stage ORDER BY i;
 SAVEPOINT guard;
-MERGE INTO pg_temp.cr_stage t USING public.cr_stage s ON t.i = s.i
+MERGE INTO catalogless.cr_stage t USING public.cr_stage s ON t.i = s.i
   WHEN MATCHED THEN UPDATE SET x = 0;
 ROLLBACK TO guard;
 SELECT * FROM public.cr_stage ORDER BY i;
 
 -- Reanalysis must start from the original argument list and aliases.
 PREPARE cr_select(int) AS WITH src AS (SELECT $1 AS k)
-  SELECT v.a + src.k, v.b FROM pg_temp.cr_stage v(a,b), src;
+  SELECT v.a + src.k, v.b FROM catalogless.cr_stage v(a,b), src;
 EXECUTE cr_select(10);
 SELECT * FROM cr_stage ORDER BY i;
-DROP TABLE pg_temp.cr_stage;
+DROP TABLE catalogless.cr_stage;
 CREATE TEMP TABLE cr_stage WITH (catalogless) AS
   SELECT 5 AS i, 19 AS x DISTRIBUTED BY (i);
 EXECUTE cr_select(20);

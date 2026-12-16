@@ -46,6 +46,8 @@
 typedef struct TempResultStream TempResultStream;
 typedef struct TempResultWriter TempResultWriter;
 
+/* Fixed by catalogless.control (relocatable = false). */
+#define CATALOGLESS_SCHEMA "catalogless"
 #define TEMPRESULT_MAX_ENTRIES 1024
 
 /*

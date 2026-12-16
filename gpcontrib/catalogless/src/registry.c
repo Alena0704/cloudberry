@@ -225,70 +225,44 @@ TempResultLookupId(const char *name, int32 vid)
 }
 
 /*
- * An override search path may exclude the temporary schema entirely.
- * For a FROM item the parser has already checked every catalog namespace.
- * Utility statements do their own lookup only on a session name match.
- */
-static bool
-session_name_visible(const char *name, bool catalog_checked)
-{
-	List	   *path = fetch_search_path(true);
-	ListCell   *lc;
-	bool		visible = false;
-
-	foreach(lc, path)
-	{
-		Oid			nsp = lfirst_oid(lc);
-
-		if (isTempNamespace(nsp))
-			visible = true;
-
-		if (catalog_checked)
-		{
-			uint32		hashvalue;
-
-			hashvalue = GetSysCacheHashValue2(RELNAMENSP, CStringGetDatum(name),
-											  ObjectIdGetDatum(nsp));
-			*watch_word(hashvalue) |= watch_bit(hashvalue);
-		}
-		else if (OidIsValid(get_relname_relid(name, nsp)))
-		{
-			visible = false;
-			break;
-		}
-	}
-	list_free(path);
-	return visible;
-}
-
-/*
- * A FROM provider sees only catalog misses. Utility commands resolve their
- * own targets, so they must also respect visible catalog relations.
+ * Only explicitly qualified references can name a result. In particular,
+ * adding the extension schema to search_path must not expose bare names.
+ * The FROM provider sees only catalog misses. Utility commands must check
+ * schema access and give real relations the same precedence themselves.
  */
 TempResultEntry *
 TempResultResolve(const RangeVar *rv, bool catalog_checked)
 {
 	TempResultEntry *entry;
+	Oid			nsp;
 
-	/* Segment-local SQL (including SPI) uses ordinary catalog lookup. */
-	if (Gp_role == GP_ROLE_EXECUTE)
+	if (Gp_role == GP_ROLE_EXECUTE || rv->schemaname == NULL ||
+		strcmp(rv->schemaname, CATALOGLESS_SCHEMA) != 0)
 		return NULL;
+
 	entry = TempResultLookup(rv->relname);
 	if (!entry)
 		return NULL;
-
 	if (rv->catalogname != NULL &&
 		strcmp(rv->catalogname, get_database_name(MyDatabaseId)) != 0)
 		return NULL;
 
-	if (rv->schemaname != NULL)
+	if (catalog_checked)
 	{
-		if (!isTempNamespace(LookupExplicitNamespace(rv->schemaname, true)))
+		uint32		hashvalue;
+
+		/* Invalidate a saved plan if a real namesake appears here. */
+		nsp = get_namespace_oid(CATALOGLESS_SCHEMA, false);
+		hashvalue = GetSysCacheHashValue2(RELNAMENSP, CStringGetDatum(rv->relname),
+										 ObjectIdGetDatum(nsp));
+		*watch_word(hashvalue) |= watch_bit(hashvalue);
+	}
+	else
+	{
+		nsp = LookupExplicitNamespace(CATALOGLESS_SCHEMA, true);
+		if (!OidIsValid(nsp) || OidIsValid(get_relname_relid(rv->relname, nsp)))
 			return NULL;
 	}
-	else if (!session_name_visible(rv->relname, catalog_checked))
-		return NULL;
-
 	return entry;
 }
 
@@ -312,6 +286,7 @@ TempResultCheckCanCreate(void)
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("catalogless extension is not installed in this database"),
 						errhint("Run CREATE EXTENSION catalogless before creating catalogless tables.")));
+	(void) LookupExplicitNamespace(CATALOGLESS_SCHEMA, false);
 	if (object_aclcheck(DatabaseRelationId, MyDatabaseId, GetUserId(), ACL_CREATE_TEMP) != ACLCHECK_OK)
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
