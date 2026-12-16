@@ -17,10 +17,32 @@
 
 GRANT USAGE ON SCHEMA catalogless TO PUBLIC;
 
--- The parser constructs this RTE; the CustomPath replaces its executable scan.
+-- The parser builds the marker call. The custom path supplies the distribution.
 CREATE FUNCTION catalogless_scan(integer, text) RETURNS SETOF record
-AS 'MODULE_PATHNAME', 'catalogless_scan' LANGUAGE C VOLATILE PARALLEL UNSAFE;
+AS 'MODULE_PATHNAME', 'catalogless_scan'
+LANGUAGE C VOLATILE PARALLEL UNSAFE EXECUTE ON ANY;
 
--- Only dispatched writer QEs can perform the operation; the registry checks owner.
+-- Only commands dispatched to writer segments may change the registry.
 CREATE FUNCTION catalogless_drop_internal(text, integer) RETURNS void
-AS 'MODULE_PATHNAME', 'catalogless_drop_internal' LANGUAGE C VOLATILE PARALLEL UNSAFE;
+AS 'MODULE_PATHNAME', 'catalogless_drop_internal'
+LANGUAGE C VOLATILE PARALLEL UNSAFE;
+
+CREATE FUNCTION catalogless_discard_internal() RETURNS void
+AS 'MODULE_PATHNAME', 'catalogless_discard_internal'
+LANGUAGE C VOLATILE PARALLEL UNSAFE;
+
+-- Register the name on segments outside a partial distribution policy.
+CREATE FUNCTION catalogless_reserve_internal(text, integer, integer, integer) RETURNS void
+AS 'MODULE_PATHNAME', 'catalogless_reserve_internal'
+LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
+
+CREATE FUNCTION catalogless_table_size_internal(text, integer, integer) RETURNS bigint
+AS 'MODULE_PATHNAME', 'catalogless_table_size_internal'
+LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
+
+CREATE FUNCTION table_size(text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'catalogless_table_size'
+LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
+
+COMMENT ON FUNCTION table_size(text) IS
+'Total bytes in the current catalogless table files across participating segments';
