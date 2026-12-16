@@ -13,6 +13,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
+-- Verify fallback from GPORCA to the PostgreSQL planner for catalogless queries.
 \pset format unaligned
 \pset tuples_only on
 BEGIN;

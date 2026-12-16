@@ -20,7 +20,7 @@ EXTENSION = catalogless
 DATA = catalogless--1.0.sql
 PGFILEDESC = "catalogless - session-local distributed temporary results"
 PG_CPPFLAGS = -I$(srcdir)/include
-REGRESS = catalogless_extension catalogless_temp catalogless_security catalogless_insert \
+REGRESS = catalogless_extension catalogless_temp catalogless_security catalogless_readonly \
 	catalogless_subxact catalogless_workfiles catalogless_session catalogless_size \
 	catalogless_relation catalogless_spi catalogless_orca
 REGRESS_OPTS = --load-extension=catalogless
