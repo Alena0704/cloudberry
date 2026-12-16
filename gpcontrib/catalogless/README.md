@@ -58,14 +58,21 @@ defaults to `off`. A superuser can set it in the current session or use
 Turning it off leaves existing results accessible.
 
 A role needs `USAGE` on the extension schema (granted to `PUBLIC` at
-installation), `TEMP` on the database and the privileges required by the
-source query. Ordinary CTAS, including `WITH (catalogless=false)`, keeps its
-usual privilege checks.
+installation) and the privileges required by the source query. Creating a
+result requires neither `TEMP` on the database nor `CREATE` on the schema.
+The `TEMP` keyword specifies the session lifetime. Ordinary CTAS, including
+`WITH (catalogless=false)`, keeps its normal privilege checks.
 
 A catalogless table is a **read-only result**. Supply all its rows in
 `CREATE TEMP TABLE catalogless.stage WITH (catalogless) AS SELECT ...`.
 To process data in stages, create another result from the previous one.
 You can also use a result as the source of an `INSERT` into an ordinary table.
+
+You can create, read and drop results in a `READ ONLY` transaction.
+The source query still obeys the transaction's read-only restrictions.
+A result can occupy segment disk space across transactions. The normal
+temporary file and workfile limits apply. The session can hold up to
+1,024 results, with no separate byte limit for their combined size.
 
 As with ordinary temporary tables, the default is **ON COMMIT PRESERVE ROWS**.
 To limit the lifetime to one transaction, specify **ON COMMIT DROP**.
@@ -318,6 +325,8 @@ cluster with the matching server binaries on `PATH`. Install
 `gp_workfile_mgr` library for the accounting checks. The regression driver
 creates the extension in the test database.
 
+`catalogless_security` checks creation without `TEMP` or `CREATE`, revoked
+schema access, column privileges, ownership and read-only transactions.
 `catalogless_readonly` checks that direct, prepared and coordinator-side SPI
 writes use catalog tables and leave session results intact. The session test covers
 autocommit, prepared statements, savepoints, full rollback, commit actions,

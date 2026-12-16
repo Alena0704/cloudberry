@@ -34,7 +34,6 @@
 #include "access/xact.h"
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
-#include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
 #include "catalogless.h"
 #include "cdb/cdbvars.h"
@@ -286,12 +285,8 @@ TempResultCheckCanCreate(void)
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("catalogless extension is not installed in this database"),
 						errhint("Run CREATE EXTENSION catalogless before creating catalogless tables.")));
+	/* No catalog object or temporary namespace is created. */
 	(void) LookupExplicitNamespace(CATALOGLESS_SCHEMA, false);
-	if (object_aclcheck(DatabaseRelationId, MyDatabaseId, GetUserId(), ACL_CREATE_TEMP) != ACLCHECK_OK)
-		ereport(ERROR,
-				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("permission denied to create temporary tables in database \"%s\"",
-						get_database_name(MyDatabaseId))));
 	if (InSecurityRestrictedOperation())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),

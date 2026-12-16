@@ -15,6 +15,69 @@
 
 -- Privilege, TOAST ownership, metadata and name-resolution checks.
 CREATE ROLE regress_catalogless_user;
+-- A read-only analyst can materialize only the columns they can read.
+BEGIN;
+SET LOCAL catalogless.enable = on;
+CREATE TABLE public.cr_input(id int, secret int) DISTRIBUTED BY (id);
+INSERT INTO public.cr_input VALUES (7, 42);
+GRANT SELECT (id) ON public.cr_input TO regress_catalogless_user;
+REVOKE TEMP ON DATABASE :"DBNAME" FROM PUBLIC;
+SET LOCAL ROLE regress_catalogless_user;
+SELECT has_database_privilege(current_database(), 'TEMP') AS can_temp,
+       has_schema_privilege('catalogless', 'CREATE') AS can_create,
+       has_schema_privilege('catalogless', 'USAGE') AS can_use;
+DO $$
+BEGIN
+  BEGIN
+    SET LOCAL catalogless.enable = on;
+    RAISE EXCEPTION 'a reader changed the creation switch';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    CREATE TEMP TABLE cr_ordinary(i int) DISTRIBUTED RANDOMLY;
+    RAISE EXCEPTION 'ordinary temp table created without TEMP';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    CREATE TEMP TABLE catalogless.cr_denied WITH (catalogless) AS
+      SELECT secret FROM public.cr_input DISTRIBUTED RANDOMLY;
+    RAISE EXCEPTION 'CTAS read a column without SELECT';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END $$;
+SET TRANSACTION READ ONLY;
+SHOW transaction_read_only;
+CREATE TEMP TABLE catalogless.cr_visible WITH (catalogless) AS
+  SELECT id FROM public.cr_input DISTRIBUTED BY (id);
+SELECT id FROM catalogless.cr_visible;
+SELECT pg_my_temp_schema() = 0 AS no_temp_namespace;
+DROP TABLE catalogless.cr_visible;
+-- Even the table owner cannot use the source query to bypass READ ONLY.
+RESET ROLE;
+DO $$
+BEGIN
+  BEGIN
+    CREATE TEMP TABLE catalogless.cr_bad WITH (catalogless) AS
+      WITH removed AS (DELETE FROM public.cr_input RETURNING id)
+      SELECT id FROM removed DISTRIBUTED BY (id);
+    RAISE EXCEPTION 'read-only CTAS modified its input';
+  EXCEPTION WHEN read_only_sql_transaction THEN NULL;
+  END;
+END $$;
+ROLLBACK;
+
+BEGIN READ ONLY;
+SET LOCAL catalogless.enable = on;
+SET LOCAL ROLE regress_catalogless_user;
+CREATE TEMP TABLE catalogless.cr_readonly WITH (catalogless) AS
+  SELECT 27 AS id DISTRIBUTED BY (id);
+COMMIT;
+BEGIN READ ONLY;
+SET LOCAL ROLE regress_catalogless_user;
+SELECT id FROM catalogless.cr_readonly;
+DROP TABLE catalogless.cr_readonly;
+COMMIT;
+
 BEGIN;
 SET LOCAL optimizer = off;
 SET LOCAL catalogless.enable = on;
@@ -136,25 +199,15 @@ RESET ROLE;
 DEALLOCATE cr_access;
 ROLLBACK TO schema_acl;
 RELEASE schema_acl;
--- Check TEMP privilege even when the session already has a temp namespace.
+-- With USAGE restored, a role without TEMP can create a session result.
 DO $$
 BEGIN
   EXECUTE 'REVOKE TEMP ON DATABASE ' || quote_ident(current_database()) || ' FROM PUBLIC';
 END $$;
 SET LOCAL ROLE regress_catalogless_user;
-DO $$
-BEGIN
-  BEGIN
-    EXECUTE 'CREATE TEMP TABLE cr_denied WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY';
-    RAISE EXCEPTION 'creating without TEMP privilege was allowed';
-  EXCEPTION WHEN insufficient_privilege THEN NULL;
-  END;
-  BEGIN
-    CREATE TEMP TABLE IF NOT EXISTS cr_source WITH (catalogless) AS SELECT 1 AS id;
-    RAISE EXCEPTION 'IF NOT EXISTS bypassed the TEMP privilege check';
-  EXCEPTION WHEN insufficient_privilege THEN NULL;
-  END;
-END $$;
+CREATE TEMP TABLE cr_allowed WITH (catalogless) AS SELECT 7 AS id DISTRIBUTED RANDOMLY;
+SELECT id FROM catalogless.cr_allowed;
+DROP TABLE catalogless.cr_allowed;
 RESET ROLE;
 
 -- Validate column metadata before registering a result or creating files.
