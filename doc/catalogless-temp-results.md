@@ -83,9 +83,10 @@ unchanged.
 Providers must invalidate cached queries with `ResetPlanCache()` when
 bindings change. Replacing a table reference can remove the dependency
 on the original relation OID. Providers must also respect qualification
-and the effective search path. `RelationNameIsVisible()` checks whether
-a catalog relation in an earlier schema would hide the candidate. This
-matters for functions that put `pg_temp` last in their search path.
+and the effective search path. For an unqualified name that matches a
+session result, `temp_namespace_first()` checks the schemas returned by
+`fetch_search_path(true)`. An ordinary relation before `pg_temp` wins.
+This matters for functions that put `pg_temp` last in their search path.
 
 * For a table in `FROM`, the parser first looks for a visible CTE or
   query-local ephemeral named relation. If neither matches, it passes the
@@ -133,38 +134,20 @@ The replacement RangeFunction carries the virtual result ID and the column
 definitions. The PostgreSQL planner uses the path hook to build a
 CataloglessRead CustomScan with the saved distribution policy.
 
-With `optimizer = on`, catalogless validates each marker and its column
-definitions before ORCA translates the query to DXL. Version 1.4 declares
-the marker `EXECUTE ON ALL SEGMENTS`. GPORCA reads `pg_proc.proexeclocation`
-into `IMDFunction` and includes the location in function metadata in
-minidumps. For a set-returning function in FROM with constant arguments,
-`ALL SEGMENTS` yields random distribution and `COORDINATOR` yields a
-singleton on the coordinator. The distributed case allows Motions even
-when the function is the only input and prevents direct dispatch from
-skipping segments. The PostgreSQL planner evaluates correlated filters
-above the Motion when a function has a fixed execution location.
+GPORCA does not call the custom path hook. For a query containing a
+catalogless scan, `CataloglessPlanner` sets `optimizer = off` before
+calling the next planner hook. A catalogless CTAS takes the same path
+even when all its inputs are ordinary tables. With `optimizer = on` and
+`optimizer_trace_fallback = on`, the extension emits an INFO message.
+It disables direct dispatch while planning so other hooks see all
+participating segments. The hook restores both settings on success and
+on error. Unrelated statements follow the usual planner selection.
 
-After optimization the extension replaces marker FunctionScans with
-CataloglessRead in the main plan and subplans. The scan remaps variables
-in ORCA's projections and filters to its tuple slot. Join order, Motions
-and slice assignments stay intact. If a scan cannot be mapped, the
-extension discards the candidate and replans the original query once
-with the PostgreSQL planner. No tuples have been read or written at this
-point. CataloglessWrite wraps the planned CTAS source. Replicated and
-partial policies use the PostgreSQL planner, as do reads with a pre-1.4
-marker.
+Version 1.5 restores `EXECUTE ON ANY` for the marker function. The custom
+path supplies the distribution of each table. For a distributed scan,
+the extension moves filters that reference the outer query above the
+Motion so the required parameters are available.
 
-A hash key depends on the table ID in the call. The same function can
-read tables with different distribution keys, so a catalog declaration
-alone cannot tell ORCA when two inputs are colocated. A future Cloudberry
-`SupportRequestDistribution` could pass the function arguments to a
-`prosupport` function and return the key columns and hash operator
-families. ORCA would need to support extension-provided support functions
-and validate the answer for each call. Until then it may add a Motion to
-a join on the stored distribution key.
-
-Direct dispatch is disabled for both planners while planning catalogless
-reads and writes so other hooks see all participating segments.
 The executor checks the identity and role again before dispatch. CREATE and
 DROP reset the plan cache so reanalysis starts from the original SQL tree.
 

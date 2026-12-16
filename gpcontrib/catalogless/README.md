@@ -20,22 +20,22 @@ limitations under the License.
 Load `catalogless` through `shared_preload_libraries` on the coordinator
 and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
 in the target database. The server must include the relation hook registry
-(`register_parse_relation_hooks`), support for fixed-location table functions
-in both planners and the MPP plan and workfile fixes.
+(`register_parse_relation_hooks`) and the MPP plan and workfile fixes.
 Build and install the server and module together on every node. Rebuild any
 other relation providers against the updated parser header.
 
-To upgrade from versions 1.0 through 1.3, install the new binaries and SQL
+To upgrade from versions 1.0 through 1.4, install the new binaries and SQL
 scripts on all nodes, restart the cluster and run the following command in
 each database that has the extension.
 
 ```sql
-ALTER EXTENSION catalogless UPDATE TO '1.4';
+ALTER EXTENSION catalogless UPDATE TO '1.5';
 ```
 
-Version 1.4 declares `catalogless_scan` with `EXECUTE ON ALL SEGMENTS`.
-Before the SQL upgrade, reads using the old `EXECUTE ON ANY` declaration
-continue to use the PostgreSQL planner.
+Version 1.5 restores `EXECUTE ON ANY` on the internal `catalogless_scan`
+function. Upgrade before using catalogless tables with the new server.
+Keeping the 1.4 declaration can cause planning errors for correlated
+queries.
 
 ## Lifetime
 
@@ -245,12 +245,15 @@ dependencies. Use built-in non-composite columns, built-in collations and
 built-in distribution operator classes. Use SELECT to read a result and
 DROP TABLE to release it.
 
-## Choosing the optimizer
+## Planner selection
 
-With `optimizer = on`, GPORCA can plan SELECT and CTAS sources for
-hash-distributed and randomly distributed results on all segments.
-CTAS honors `optimizer_enable_ctas`.
-Run this example on a cluster built with ORCA.
+Catalogless reads and CTAS use the PostgreSQL planner, even in a session
+with `optimizer = on`. This applies to the whole statement, including
+joins with ordinary tables. Other statements keep the session's optimizer
+setting. Enable `optimizer_trace_fallback` to see an INFO message when
+catalogless switches planners.
+
+On a cluster built with ORCA, compare these two plans in the same session.
 
 ```sql
 SET optimizer = on;
@@ -258,23 +261,13 @@ SET catalogless.enable = on;
 CREATE TEMP TABLE co_example WITH (catalogless) AS
 SELECT i FROM generate_series(1, 120) i DISTRIBUTED BY (i);
 EXPLAIN (COSTS OFF) SELECT count(*) FROM co_example;
+EXPLAIN (COSTS OFF) SELECT 1;
 DROP TABLE co_example;
 ```
 
-Look for both `Optimizer: GPORCA` and `Custom Scan (CataloglessRead)`.
-Each segment reads its own files. ORCA treats the scan as randomly
-distributed even when the file contents are partitioned by a hash key.
-It uses its table-function estimates and can add a redistribution to a
-join that the PostgreSQL planner could perform locally.
+The first plan shows `Optimizer: Postgres query optimizer` and
+`Custom Scan (CataloglessRead)`. The second query can use GPORCA.
 
-The PostgreSQL planner handles replicated or partial-segment results,
-`optimizer = off` and queries that ORCA declines, such as whole-row
-references. If the extension cannot map a GPORCA scan to the stored tuple
-descriptor, it replans the original query once with the PostgreSQL planner
-before execution. Enable `optimizer_trace_fallback` for diagnostics. Invalid
-marker calls and access violations still raise errors.
-
-Both paths use the same files and transaction rules.
 Catalogless disables direct dispatch during planning of reads and
 writes so other hooks see all participating segments. For example, Anser
 uses this set to count the producers of a runtime filter.
@@ -288,8 +281,9 @@ actions, held cursors across commit, DISCARD with a live reader and rejection
 of user-issued PREPARE TRANSACTION. The workfile test checks retained byte
 charges and cleanup after failed CTAS. The relation test exercises
 CTE shadowing, qualified names, MERGE, prepared SELECT after recreation
-and direct marker calls in stored definitions. The ORCA test checks actual
-plans, joins, CTAS projections, cached reads and savepoint rollback.
+and direct marker calls in stored definitions. The fallback test checks the
+planner and scan type for reads, joins and CTAS. It also checks that an
+ordinary query can use GPORCA after a planning error.
 
 Run `make -C src/test/modules/test_parse_relation_hooks install installcheck`
 to test two relation providers on a development cluster without catalogless.
