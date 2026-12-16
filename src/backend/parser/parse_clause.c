@@ -70,7 +70,6 @@ static Node *transformJoinUsingClause(ParseState *pstate,
 									  List *leftVars, List *rightVars);
 static Node *transformJoinOnClause(ParseState *pstate, JoinExpr *j,
 								   List *namespace);
-static ParseNamespaceItem *transformTableEntry(ParseState *pstate, RangeVar *r);
 static ParseNamespaceItem *transformRangeSubselect(ParseState *pstate,
 												   RangeSubselect *r);
 static ParseNamespaceItem *transformRangeFunction(ParseState *pstate,
@@ -282,14 +281,6 @@ setTargetTable(ParseState *pstate, RangeVar *relation,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
 						relation->relname)));
-
-	/* A provider must never redirect writes to a hidden catalog table. */
-	if (lookupRelationProvider(pstate, relation, NULL))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot modify relation \"%s\" provided by an extension",
-						relation->relname),
-				 parser_errposition(pstate, relation->location)));
 
 	/* Close old target; this could only happen for multi-action rules */
 	if (pstate->p_target_relation != NULL)
@@ -547,16 +538,6 @@ transformJoinOnClause(ParseState *pstate, JoinExpr *j, List *namespace)
 }
 
 /*
- * transformTableEntry --- transform a RangeVar (simple relation reference)
- */
-static ParseNamespaceItem *
-transformTableEntry(ParseState *pstate, RangeVar *r)
-{
-	/* addRangeTableEntry does all the work */
-	return addRangeTableEntry(pstate, r, r->alias, r->inh, true);
-}
-
-/*
  * transformRangeSubselect --- transform a sub-SELECT appearing in FROM
  */
 static ParseNamespaceItem *
@@ -676,18 +657,6 @@ transformRangeFunction(ParseState *pstate, RangeFunction *r)
 					qualified_name_list = stringToQualifiedNameList(strVal(&arg_val->val), NULL);
 					rel = makeRangeVarFromNameList(qualified_name_list);
 					rel->location = arg_val->location;
-
-					/*
-					 * forceDistRandom requires an actual relation.  Never
-					 * silently bypass a provider and scan a namesake.
-					 */
-					if (lookupRelationProvider(pstate, rel, NULL))
-						ereport(ERROR,
-								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-								 errmsg("%s requires a catalog relation", GP_DIST_RANDOM_NAME),
-								 errdetail("Relation \"%s\" is provided by an extension.", rel->relname),
-								 errhint("Specify the schema of the intended catalog relation."),
-								 parser_errposition(pstate, rel->location)));
 
 					rte = addRangeTableEntry(pstate, rel, r->alias, false, true);
 
@@ -1306,12 +1275,11 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 
 		if (!nsitem)
 		{
-			Node	   *replacement;
+			Node	   *replacement = NULL;
 
-			if (lookupRelationProvider(pstate, rv, &replacement))
+			nsitem = addRangeTableEntryForFrom(pstate, rv, &replacement);
+			if (!nsitem)
 				return transformFromClauseItem(pstate, replacement, top_nsitem, namespace);
-
-			nsitem = transformTableEntry(pstate, rv);
 		}
 
 		*top_nsitem = nsitem;

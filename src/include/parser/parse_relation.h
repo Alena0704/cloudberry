@@ -24,21 +24,15 @@
  * registration gets the first chance at each name.  Do not change the
  * registry from a callback, delegate, or modify the input tree.
  *
- * resolveFrom is required.  For a FROM item, local CTEs and ENRs have
- * priority.  Return false to decline or supply a fresh raw FROM item and
- * return true.  The parser analyzes the item recursively, so avoid cycles.
- * A NULL output requests only a name check (DML targets, gp_dist_random).
- * The answer must be the same in both modes.
+ * resolveFrom runs only for a plain FROM item after local CTEs, ENRs and
+ * catalog lookup have all failed to resolve the name. The output
+ * pointer is always non-NULL. Return false to decline or supply a fresh
+ * raw FROM item and return true. Avoid cycles as the replacement is
+ * analyzed recursively. DML targets and gp_dist_random use catalog lookup.
  *
- * A local ENR also hides a DML target, while a CTE does not.  A name
- * claimed by a provider cannot be the target of a modifying statement.
- *
- * Providers run before catalog lookup.  Honor qualification, privileges,
- * search_path and the position of pg_temp, including in SECURITY DEFINER
- * code. Check for an earlier catalog relation before claiming a name.
- * A replacement need not depend on the OID of the hidden relation.  Call
- * ResetPlanCache() when names are added, removed or rebound, including on
- * rollback, and when registration changes the meaning of cached queries.
+ * Honor explicit schema names and privileges. Invalidate cached queries
+ * when provider bindings change, including on rollback. A new catalog
+ * relation can also supersede a previously resolved provider reference.
  */
 typedef struct ParseRelationHooks
 {
@@ -53,8 +47,6 @@ typedef struct ParseRelationHooks
 
 extern void RegisterParseRelationHooks(ParseRelationHooks *hooks, Size size);
 extern void unregister_parse_relation_hooks(ParseRelationHooks *hooks);
-extern bool lookupRelationProvider(ParseState *pstate, const RangeVar *rv,
-								   Node **replacement);
 
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
 	"specified number of columns in WITH query \"%s\" must not " \
@@ -93,6 +85,9 @@ extern ParseNamespaceItem *addRangeTableEntry(ParseState *pstate,
 											  Alias *alias,
 											  bool inh,
 											  bool inFromCl);
+extern ParseNamespaceItem *addRangeTableEntryForFrom(ParseState *pstate,
+													 RangeVar *relation,
+													 Node **replacement);
 extern ParseNamespaceItem *addRangeTableEntryForRelation(ParseState *pstate,
 														 Relation rel,
 														 int lockmode,

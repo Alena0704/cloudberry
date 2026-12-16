@@ -40,13 +40,10 @@ static ParseRelationHooks reader;
 static bool
 resolve_alias(const RangeVar *rv, Node **replacement, char *name)
 {
-	if (replacement)
-	{
-		RangeVar   *rel = makeRangeVar("public", name, rv->location);
+	RangeVar   *rel = makeRangeVar("public", name, rv->location);
 
-		rel->alias = rv->alias ? copyObject(rv->alias) : makeAlias(pstrdup(rv->relname), NIL);
-		*replacement = (Node *) rel;
-	}
+	rel->alias = rv->alias ? copyObject(rv->alias) : makeAlias(pstrdup(rv->relname), NIL);
+	*replacement = (Node *) rel;
 	return true;
 }
 
@@ -66,11 +63,7 @@ resolve_other(ParseState *pstate, const RangeVar *rv, Node **replacement)
 	if (rv->schemaname)
 		return false;
 	if (strcmp(rv->relname, "pr_probe") == 0)
-	{
-		if (replacement)
-			elog(ERROR, "unexpected replacement for a name probe");
-		return true;
-	}
+		elog(ERROR, "provider called for a catalog-only reference");
 	if (strcmp(rv->relname, "pr_shared") && strcmp(rv->relname, "pr_alternate"))
 		return false;
 	return resolve_alias(rv, replacement, "pr_other");
