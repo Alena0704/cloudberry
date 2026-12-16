@@ -294,6 +294,10 @@ check_ctas(CreateTableAsStmt *ctas, bool catalogless)
 	if (catalogless)
 	{
 		TempResultCheckCanCreate();
+		if (ctas->into->onCommit == ONCOMMIT_DELETE_ROWS)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("ON COMMIT DELETE ROWS is not supported for catalogless temp tables"),
+							errhint("Use ON COMMIT DROP to release the result at commit.")));
 		if (ctas->if_not_exists)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("IF NOT EXISTS is not supported for catalogless temp tables")));

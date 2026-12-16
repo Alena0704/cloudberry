@@ -66,6 +66,8 @@ Ordinary CTAS and `WITH (catalogless=false)` follow normal creation rules.
 
 As with ordinary temporary tables, the default is **ON COMMIT PRESERVE ROWS**.
 To limit the lifetime to one transaction, specify **ON COMMIT DROP**.
+`ON COMMIT DELETE ROWS` is unsupported because a read-only result cannot
+be filled again after its rows are removed.
 
 ```sql
 SET catalogless.enable = on;
@@ -84,20 +86,16 @@ ROLLBACK;
 SELECT count(*) FROM stage;  -- 3
 
 BEGIN;
-CREATE TEMP TABLE scratch WITH (catalogless) ON COMMIT DELETE ROWS AS
-SELECT * FROM stage DISTRIBUTED BY (id);
 CREATE TEMP TABLE once_only WITH (catalogless) ON COMMIT DROP AS
 SELECT * FROM stage DISTRIBUTED BY (id);
 COMMIT;
 
-SELECT count(*) FROM scratch;  -- 0
-DROP TABLE stage, scratch;
+DROP TABLE stage;
 ```
 
 | Action | After a successful commit |
 | --- | --- |
 | Omitted or `ON COMMIT PRESERVE ROWS` | Keep the name, columns, distribution and rows in this session |
-| `ON COMMIT DELETE ROWS` | Release the files and keep an empty, read-only table. Drop and recreate it to load new data |
 | `ON COMMIT DROP` | Release the entire result. With autocommit this happens when CREATE finishes |
 
 A rollback removes new results and restores dropped names. Rolling back to
@@ -282,11 +280,11 @@ uses this set to count the producers of a runtime filter.
    For a distributed input, filters that need parameters from the outer
    query run above the Motion.
 4. **Execute the plan.** Before dispatch, the executor hook verifies the
-   ID and owner, pins each result and refreshes the empty-result flag in
-   a copy of the plan. A prepared scan can thus skip files released by
-   `ON COMMIT DELETE ROWS`. For CTAS, the utility hook wraps the source
-   plan in `CataloglessWrite`. Plain `EXPLAIN` shows the source plan without
-   registering a target. `EXPLAIN ANALYZE` rejects a catalogless CTAS.
+   result ID and ownership. It pins the result for the lifetime of the
+   query without changing the cached plan.
+   For CTAS, the utility hook wraps the source plan in `CataloglessWrite`.
+   Plain `EXPLAIN` shows the source plan without registering a target.
+   `EXPLAIN ANALYZE` rejects a catalogless CTAS.
 
 For modification targets and `gp_dist_random`, the parser requests only
 a name check. A match stops the operation before it opens a hidden catalog
@@ -310,8 +308,8 @@ creates the extension in the test database.
 
 `catalogless_readonly` checks that direct, prepared and coordinator-side SPI
 writes cannot modify a result or a hidden catalog table. The session test covers
-autocommit, prepared statements, savepoints, full rollback, all three commit
-actions, held cursors across commit, DISCARD with a live reader and rejection
+autocommit, prepared statements, savepoints, full rollback, commit actions,
+held cursors across commit, DISCARD with a live reader and rejection
 of user-issued PREPARE TRANSACTION. The workfile test checks retained byte
 charges and cleanup after failed CTAS. The relation test exercises
 CTE shadowing, qualified names, MERGE, prepared SELECT after recreation

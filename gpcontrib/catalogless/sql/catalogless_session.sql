@@ -88,6 +88,17 @@ END $$;
 SELECT count(*) FROM cls;
 DROP TABLE cls_heap;
 
+-- A result used only by an initplan stays pinned until the cursor closes.
+BEGIN;
+DECLARE cls_nested CURSOR FOR SELECT (SELECT max(i) FROM cls);
+SAVEPOINT busy;
+DROP TABLE cls;
+ROLLBACK TO busy;
+FETCH ALL FROM cls_nested;
+CLOSE cls_nested;
+DROP TABLE cls;
+ROLLBACK;
+
 -- The coordinator rejects user PREPARE before the pre-prepare callback.
 BEGIN;
 CREATE TEMP TABLE cls_2pc WITH (catalogless) AS SELECT * FROM cls DISTRIBUTED BY (i);
@@ -95,24 +106,36 @@ PREPARE TRANSACTION 'catalogless_session_prepare';
 ROLLBACK;
 SELECT count(*), sum(i) FROM cls;
 
--- Exercise all actions together, including empty readers after DELETE ROWS.
+-- Reject DELETE ROWS before planning the source or reserving the name.
+DO $$
+DECLARE cmd text;
+BEGIN
+  FOREACH cmd IN ARRAY ARRAY['CREATE', 'EXPLAIN CREATE'] LOOP
+    BEGIN
+      EXECUTE cmd || ' TEMP TABLE cls_keep WITH (catalogless) ON COMMIT DELETE ROWS AS SELECT 1/0 AS i DISTRIBUTED BY (i)';
+      RAISE EXCEPTION 'catalogless accepted ON COMMIT DELETE ROWS';
+    EXCEPTION WHEN feature_not_supported THEN
+      IF SQLERRM NOT LIKE '%ON COMMIT DELETE ROWS%' THEN RAISE; END IF;
+    END;
+  END LOOP;
+END $$;
+-- Ordinary temporary tables retain all their ON COMMIT options.
 BEGIN;
+CREATE TEMP TABLE cls_plain WITH (catalogless=false) ON COMMIT DELETE ROWS AS
+SELECT * FROM cls DISTRIBUTED BY (i);
 CREATE TEMP TABLE cls_keep WITH (catalogless) ON COMMIT PRESERVE ROWS AS
 SELECT * FROM cls DISTRIBUTED RANDOMLY;
-CREATE TEMP TABLE cls_empty WITH (catalogless) ON COMMIT DELETE ROWS AS
-SELECT * FROM cls DISTRIBUTED REPLICATED;
 CREATE TEMP TABLE cls_short WITH (catalogless) ON COMMIT DROP AS
 SELECT * FROM cls DISTRIBUTED BY (i);
-PREPARE cls_empty_read AS SELECT count(*), sum(i) FROM cls_empty;
-EXECUTE cls_empty_read;
+PREPARE cls_keep_read AS SELECT count(*), sum(i) FROM cls_keep;
+EXECUTE cls_keep_read;
 SELECT count(*) FROM cls_short;
 COMMIT;
-SELECT count(*), sum(i) FROM cls_keep;
-EXECUTE cls_empty_read;
+EXECUTE cls_keep_read;
+DEALLOCATE cls_keep_read;
+SELECT count(*) FROM cls_plain;
+DROP TABLE cls_plain;
 SELECT * FROM cls_short;
-INSERT INTO cls_empty VALUES (12);
-EXECUTE cls_empty_read;
-DEALLOCATE cls_empty_read;
 
 -- Top-level abort of a new result must release its name.
 BEGIN;

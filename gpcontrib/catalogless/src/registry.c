@@ -601,14 +601,7 @@ finish_changes(bool commit, SubTransactionId subid, SubTransactionId parent)
 			forget_entry(entry);
 		}
 		else
-		{
 			entry->create_subid = InvalidSubTransactionId;
-			if (entry->oncommit == ONCOMMIT_DELETE_ROWS)
-			{
-				TempResultCloseWriter(entry);
-				entry->rowcount = 0;
-			}
-		}
 	}
 	if (top)
 		have_changes = false;
