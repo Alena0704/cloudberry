@@ -30,14 +30,3 @@ LANGUAGE C VOLATILE PARALLEL UNSAFE;
 CREATE FUNCTION catalogless_discard_internal() RETURNS void
 AS 'MODULE_PATHNAME', 'catalogless_discard_internal'
 LANGUAGE C VOLATILE PARALLEL UNSAFE;
-
-CREATE FUNCTION catalogless_table_size_internal(text, integer, integer) RETURNS bigint
-AS 'MODULE_PATHNAME', 'catalogless_table_size_internal'
-LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
-
-CREATE FUNCTION table_size(text) RETURNS bigint
-AS 'MODULE_PATHNAME', 'catalogless_table_size'
-LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
-
-COMMENT ON FUNCTION table_size(text) IS
-'Total bytes in the current catalogless table files across participating segments';

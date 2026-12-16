@@ -375,7 +375,6 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	registry_session = gp_session_id;
 	have_changes = true;
 	entry->rowcount = 0;
-	entry->end = 0;
 	entry->writer = NULL;
 	entry->creating = true;
 	entry->active_readers = 0;

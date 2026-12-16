@@ -24,12 +24,9 @@
 #include "cdb/cdbdisp_query.h"
 #include "cdb/cdbllize.h"
 #include "cdb/cdbvars.h"
-#include "cdb/cdbutil.h"
 #include "cdb/memquota.h"
 #include "commands/createas.h"
 #include "commands/defrem.h"
-#include "commands/explain.h"
-#include "commands/extension.h"
 #include "executor/executor.h"
 #include "utils/lsyscache.h"
 #include "fmgr.h"
@@ -40,7 +37,6 @@
 #include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
-#include "utils/regproc.h"
 #include "utils/resgroup.h"
 #include "utils/snapmgr.h"
 
@@ -242,54 +238,6 @@ catalogless_discard_internal(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
-PG_FUNCTION_INFO_V1(catalogless_table_size_internal);
-Datum
-catalogless_table_size_internal(PG_FUNCTION_ARGS)
-{
-	TempResultEntry *entry;
-
-	check_writer_command("catalogless_table_size_internal");
-	/* Dispatch reaches all primaries, including those outside the policy. */
-	if (GpIdentity.segindex >= PG_GETARG_INT32(2))
-		PG_RETURN_INT64(0);
-	entry = TempResultLookupId(text_to_cstring(PG_GETARG_TEXT_PP(0)),
-							   PG_GETARG_INT32(1));
-	PG_RETURN_INT64(entry->end);
-}
-
-PG_FUNCTION_INFO_V1(catalogless_table_size);
-Datum
-catalogless_table_size(PG_FUNCTION_ARGS)
-{
-	char	   *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
-	RangeVar   *rv = makeRangeVarFromNameList(stringToQualifiedNameList(name, NULL));
-	TempResultEntry *entry;
-	char	   *sql;
-	int64		size;
-
-	if (Gp_role == GP_ROLE_EXECUTE)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("catalogless.table_size must be called on the coordinator")));
-
-	entry = TempResultResolve(rv);
-	if (!entry)
-		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_TABLE),
-						errmsg("catalogless temp table \"%s\" does not exist", name)));
-	TempResultCheckOwner(entry);
-	if (entry->creating)
-		ereport(ERROR, (errcode(ERRCODE_OBJECT_IN_USE),
-						errmsg("catalogless temp table \"%s\" is being written", entry->name)));
-	if (Gp_role == GP_ROLE_UTILITY)
-		PG_RETURN_INT64(entry->end);
-
-	/* Count every physical copy, including all replicas of a replicated table. */
-	sql = psprintf("SELECT catalogless.catalogless_table_size_internal(%s, %d, %d)",
-				   quote_literal_cstr(entry->name), entry->vid, entry->policy->numsegments);
-	size = get_size_from_segDBs(sql);
-	pfree(sql);
-	PG_RETURN_INT64(size);
-}
-
 static void
 call_utility(PlannedStmt *stmt, const char *text, bool readOnly,
 			 ProcessUtilityContext context, ParamListInfo params,
@@ -311,104 +259,48 @@ check_target(RangeVar *rv)
 						errdetail("Catalogless temp tables support SELECT and DROP TABLE.")));
 }
 
-/* A virtual table cannot be a member of an extension being installed. */
-static bool
-skip_existing_result(const char *name, bool if_not_exists)
+/*
+ * CREATE chooses a namespace from the destination. RENAME and CREATE
+ * INDEX inherit the existing relation's namespace. For both, reject a
+ * collision before core can create a second object in pg_temp.
+ */
+static void
+check_new_name(RangeVar *rv, const char *newname)
 {
-	if (!if_not_exists)
+	const char *name = newname ? newname : rv->relname;
+	Oid			nsp;
+
+	if (!TempResultLookup(name))
+		return;
+	if (newname)
+	{
+		Oid			oid = RangeVarGetRelid(rv, NoLock, true);
+
+		if (!OidIsValid(oid))
+			return;
+		nsp = get_rel_namespace(oid);
+	}
+	else
+		nsp = RangeVarGetCreationNamespace(rv);
+	if (isTempNamespace(nsp))
 		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
 						errmsg("relation \"%s\" already exists", name),
 						errdetail("\"%s\" is a catalogless temp table.", name)));
-	if (creating_extension)
-		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						errmsg("catalogless temp table \"%s\" is not a member of extension \"%s\"",
-							   name, get_extension_name(CurrentExtensionObject))));
-	ereport(NOTICE, (errcode(ERRCODE_DUPLICATE_TABLE),
-					 errmsg("relation \"%s\" already exists, skipping", name)));
-	return true;
 }
 
-/* CREATE checks the destination namespace, regardless of FROM visibility. */
-static bool
-skip_create(RangeVar *rv, bool if_not_exists)
-{
-	if (!TempResultLookup(rv->relname) ||
-		!isTempNamespace(RangeVarGetCreationNamespace(rv)))
-		return false;
-	return skip_existing_result(rv->relname, if_not_exists);
-}
-
-/*
- * Check both execution and EXPLAIN before planning the source.  For ordinary
- * CTAS, core handles catalog entries.  For a catalogless target we bypass
- * core execution, so use its helper to initialize pg_temp and check pg_class.
- */
-static bool
-skip_ctas(CreateTableAsStmt *ctas, bool catalogless)
-{
-	/* Check eligibility before IF NOT EXISTS or creation of pg_temp. */
-	if (catalogless)
-		TempResultCheckCanCreate();
-
-	return skip_create(ctas->into->rel, ctas->if_not_exists) ||
-		(catalogless && CreateTableAsRelExists(ctas));
-}
-
-/*
- * ExplainOneUtility cannot see a catalogless target and would plan the
- * source.  Its ExplainDummyGroup is private, so supply just the skipped
- * CTAS marker and let core handle the document and result column type.
- */
 static void
-explain_skipped_ctas(ExplainStmt *stmt, DestReceiver *dest)
+check_ctas(CreateTableAsStmt *ctas, bool catalogless)
 {
-	ExplainState *es = NewExplainState();
-	TupOutputState *out;
-	const char *marker = NULL;
-	ListCell   *lc;
-
-	foreach(lc, stmt->options)
+	if (catalogless)
 	{
-		DefElem    *opt = lfirst_node(DefElem, lc);
-		char	   *format;
-
-		if (strcmp(opt->defname, "format") != 0)
-			continue;
-		format = defGetString(opt);
-		if (strcmp(format, "text") == 0)
-			marker = NULL;
-		else if (strcmp(format, "json") == 0)
-		{
-			es->format = EXPLAIN_FORMAT_JSON;
-			marker = "\n  \"CREATE TABLE AS\"";
-		}
-		else if (strcmp(format, "xml") == 0)
-		{
-			es->format = EXPLAIN_FORMAT_XML;
-			marker = "  <CREATE-TABLE-AS />\n";
-		}
-		else if (strcmp(format, "yaml") == 0)
-		{
-			es->format = EXPLAIN_FORMAT_YAML;
-			marker = "- \"CREATE TABLE AS\"";
-		}
-		else
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("unrecognized value for EXPLAIN option \"%s\": \"%s\"",
-							opt->defname, format)));
+		TempResultCheckCanCreate();
+		if (ctas->if_not_exists)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("IF NOT EXISTS is not supported for catalogless temp tables")));
+		/* Initialize pg_temp and reject an existing catalog relation. */
+		CreateTableAsRelExists(ctas);
 	}
-
-	out = begin_tup_output_tupdesc(dest, ExplainResultDesc(stmt), &TTSOpsVirtual);
-	if (marker)
-	{
-		ExplainBeginOutput(es);
-		appendStringInfoString(es->str, marker);
-		ExplainEndOutput(es);
-		do_text_output_oneline(out, es->str->data);
-	}
-	end_tup_output(out);
-	pfree(es->str->data);
+	check_new_name(ctas->into->rel, NULL);
 }
 
 /* Some utility commands carry lists of names instead of RangeVars. */
@@ -466,8 +358,7 @@ check_table_element(Node *element)
 		check_target((RangeVar *) element);
 }
 
-/* Return true if IF NOT EXISTS has already completed the command. */
-static bool
+static void
 check_utility_targets(Node *node)
 {
 	List	   *targets = NIL;
@@ -477,32 +368,25 @@ check_utility_targets(Node *node)
 	{
 		case T_CreateStmt:
 		case T_CreateForeignTableStmt:
-			if (skip_create(((CreateStmt *) node)->relation,
-							 ((CreateStmt *) node)->if_not_exists))
-				return true;
+			check_new_name(((CreateStmt *) node)->relation, NULL);
 			foreach(lc, ((CreateStmt *) node)->tableElts)
 				check_table_element(lfirst(lc));
 			targets = ((CreateStmt *) node)->inhRelations;
 			break;
 		case T_ViewStmt:
-			return skip_create(((ViewStmt *) node)->view, false);
+			check_new_name(((ViewStmt *) node)->view, NULL);
+			break;
 		case T_CreateSeqStmt:
-			return skip_create(((CreateSeqStmt *) node)->sequence,
-								((CreateSeqStmt *) node)->if_not_exists);
+			check_new_name(((CreateSeqStmt *) node)->sequence, NULL);
+			break;
 		case T_RenameStmt:
 			{
 				RenameStmt *rename = (RenameStmt *) node;
 				RangeVar   *rv = rename->relation;
 
 				check_target(rv);
-				if (rv && !rename->subname && TempResultLookup(rename->newname))
-				{
-					Oid			oid = RangeVarGetRelid(rv, NoLock, true);
-
-					if (OidIsValid(oid) && isTempNamespace(get_rel_namespace(oid)))
-						ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
-										errmsg("relation \"%s\" already exists", rename->newname)));
-				}
+				if (rv && !rename->subname)
+					check_new_name(rv, rename->newname);
 				break;
 			}
 		case T_TruncateStmt:
@@ -549,13 +433,8 @@ check_utility_targets(Node *node)
 				IndexStmt  *index = (IndexStmt *) node;
 
 				check_target(index->relation);
-				if (index->idxname && TempResultLookup(index->idxname))
-				{
-					Oid			oid = RangeVarGetRelid(index->relation, NoLock, true);
-
-					if (OidIsValid(oid) && isTempNamespace(get_rel_namespace(oid)))
-						return skip_existing_result(index->idxname, index->if_not_exists);
-				}
+				if (index->idxname)
+					check_new_name(index->relation, index->idxname);
 				break;
 			}
 		case T_CopyStmt:
@@ -594,7 +473,6 @@ check_utility_targets(Node *node)
 	foreach(lc, targets)
 		if (IsA(lfirst(lc), RangeVar))
 		check_target(lfirst_node(RangeVar, lc));
-	return false;
 }
 
 /* DO and CALL execute transient SPI commands, not stored query trees. */
@@ -651,8 +529,7 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(node);
 		bool		catalogless = catalogless_option(ctas);
 
-		if (skip_ctas(ctas, catalogless))
-			return;
+		check_ctas(ctas, catalogless);
 		if (catalogless)
 		{
 			run_ctas(ctas, text, params, env, qc);
@@ -665,9 +542,8 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 		readOnly = false;
 	}
 	if (Gp_role != GP_ROLE_EXECUTE && TempResultHasEntries() &&
-		!(IsA(node, DropStmt) && ((DropStmt *) node)->removeType == OBJECT_TABLE) &&
-		check_utility_targets(node))
-		return;
+		!(IsA(node, DropStmt) && ((DropStmt *) node)->removeType == OBJECT_TABLE))
+		check_utility_targets(node);
 	if (Gp_role != GP_ROLE_EXECUTE && IsA(node, DropStmt) &&
 		((DropStmt *) node)->removeType == OBJECT_TABLE && TempResultHasEntries())
 	{
@@ -721,12 +597,7 @@ CataloglessProcessUtility(PlannedStmt *stmt, const char *text, bool readOnly,
 			CreateTableAsStmt *ctas = (CreateTableAsStmt *) copyObject(query->utilityStmt);
 			bool		catalogless = catalogless_option(ctas);
 
-			if (skip_ctas(ctas, catalogless))
-			{
-				if (ctas->objtype == OBJECT_TABLE)
-					explain_skipped_ctas(explain, dest);
-				return;
-			}
+			check_ctas(ctas, catalogless);
 			if (catalogless)
 				source = castNode(Query, ctas->query);
 			else

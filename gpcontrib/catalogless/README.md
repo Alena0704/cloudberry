@@ -117,22 +117,14 @@ and Cloudberry resets the distributed session, its temporary results are lost
 as well. With connection pooling, use session affinity and clear temporary
 objects before reusing a backend for another client.
 
-## Name resolution and IF NOT EXISTS
+## Name resolution and creation
 
-`CREATE TEMP TABLE` checks the session's temporary schema. An existing
-`public.stage` does not prevent creation of a temporary `stage`. If the
-temporary name is already taken by a catalogless table or an ordinary
-relation, `IF NOT EXISTS` emits a notice and keeps the original object,
-columns and rows. A skipped `CREATE TABLE AS` does not execute its source
-query. Without `IF NOT EXISTS`, the duplicate name raises SQLSTATE `42P07`.
-For a skipped CTAS, plain `EXPLAIN` returns zero plan rows. JSON, XML and
-YAML return the same `CREATE TABLE AS` marker as an ordinary table. For
-example, `EXPLAIN (FORMAT JSON)` returns one row containing
-`["CREATE TABLE AS"]`.
-
-In this Cloudberry version, `CREATE TABLE IF NOT EXISTS ... AS SELECT ...`
-uses the default distribution rules. The parser rejects a trailing
-`DISTRIBUTED BY` in this form, including for ordinary tables.
+An existing `public.stage` does not prevent creation of a temporary
+`stage`. Creating a catalogless table with `IF NOT EXISTS` is unsupported
+(SQLSTATE `0A000`), including under `EXPLAIN`. A name already taken in
+`pg_temp` raises `42P07`. This also applies when an ordinary table,
+index or sequence would reuse a catalogless name, even with `IF NOT EXISTS`.
+Ordinary objects with no such conflict follow the usual Cloudberry rules.
 
 With the default search path, `FROM stage` reads the temporary table.
 With `search_path = public, pg_temp`, it reads `public.stage` first if
@@ -167,20 +159,10 @@ inside that function can return 99 or fail. This also applies to saved
 SPI plans. Pass the values from the outer query to the function. Qualify
 ordinary tables explicitly in segment-side SQL, including write targets.
 
-Use `CREATE TEMP TABLE IF NOT EXISTS` for conditional creation. Testing
-`to_regclass()` first can miss a catalogless table or find a permanent one.
-
 `gp_dist_random` requires a catalog relation. If `stage` resolves to a
 catalogless table, `gp_dist_random('stage')` raises an error. Specify
 `gp_dist_random('public.stage')` to scan a permanent namesake on the
 segments, or use `FROM stage` to read the catalogless table.
-
-Use `SELECT catalogless.table_size('pg_temp.stage')` to get the total size in
-bytes of the table's workfiles, including headers, end markers and each
-physical copy of replicated data. For readable units use
-`SELECT pg_size_pretty(catalogless.table_size('stage'))`. The function
-resolves the name in this session and checks ownership. It raises an error
-if the name resolves to an ordinary table.
 
 A row lock on a named catalogless table fails during analysis, including
 inside a CTE or an INSERT source. In a join, use `FOR UPDATE OF h` to lock

@@ -212,7 +212,6 @@ TempResultCloseWriter(TempResultEntry *entry)
 		pfree(entry->writer);
 		entry->writer = NULL;
 	}
-	entry->end = 0;
 }
 
 /* The command owns the buffer. Abort discards the entire new file. */
@@ -222,7 +221,7 @@ TempResultCreateWriter(TempResultEntry *entry)
 	TempResultStream *stream;
 	uint32		version = CATALOGLESS_FORMAT_VERSION;
 
-	Assert(!entry->writer && entry->end == 0);
+	Assert(!entry->writer);
 	entry->writer = MemoryContextAllocZero(TopMemoryContext, sizeof(TempResultWriter));
 	entry->writer->session = store_session();
 	stream = palloc0(sizeof(*stream));
@@ -287,14 +286,13 @@ TempResultWriteTuple(TempResultStream *stream, uint32 len, const void *body)
 }
 
 void
-TempResultFinishWriter(TempResultEntry *entry, TempResultStream *stream)
+TempResultFinishWriter(TempResultStream *stream)
 {
 	uint32		marker = 0;
 
 	/* All participating segments publish a marker, even for zero rows. */
 	write_bytes(stream, &marker, sizeof(marker));
 	flush_stream(stream);
-	entry->end = stream->offset;
 	pfree(stream);
 }
 

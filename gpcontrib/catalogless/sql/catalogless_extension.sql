@@ -139,54 +139,40 @@ END $$;
 -- Persisted expressions must never retain session-local identities.
 CREATE TABLE public.cl_guard(id int) DISTRIBUTED BY (id);
 INSERT INTO public.cl_guard VALUES (91);
--- Only the creation namespace counts. Skipped CTAS sources must not run.
-SET LOCAL client_min_messages = warning;
-CREATE TEMP TABLE IF NOT EXISTS cl_guard WITH (catalogless) AS SELECT 7 AS id;
-RESET client_min_messages;
+-- Check the destination namespace even when public wins in FROM.
+CREATE TEMP TABLE cl_guard WITH (catalogless) AS SELECT 7 AS id DISTRIBUTED BY (id);
 CREATE TEMP TABLE cl_other(id int) DISTRIBUTED BY (id);
 SET LOCAL search_path = public, pg_temp;
-CREATE TEMP TABLE IF NOT EXISTS ce_heap WITH (catalogless) AS SELECT 1/0 AS id;
-CREATE TEMP TABLE IF NOT EXISTS pg_temp.cl_guard USING heap AS SELECT 1/0 AS id;
-CREATE TEMP TABLE IF NOT EXISTS cl_guard WITH (catalogless) AS SELECT 1/0 AS id;
-CREATE TEMP TABLE IF NOT EXISTS cl_guard WITH (catalogless=false) AS SELECT 1/0 AS id;
-CREATE TEMP TABLE IF NOT EXISTS cl_guard(other_id int) DISTRIBUTED RANDOMLY;
-CREATE TEMP SEQUENCE IF NOT EXISTS cl_guard;
-CREATE INDEX IF NOT EXISTS cl_guard ON cl_other(id);
 DO $$
+DECLARE cmd text;
 BEGIN
-  EXECUTE 'EXPLAIN CREATE TEMP TABLE IF NOT EXISTS ce_heap WITH (catalogless) AS SELECT 1/0 AS id';
-  EXECUTE 'EXPLAIN ANALYZE CREATE TEMP TABLE IF NOT EXISTS cl_guard USING heap AS SELECT 1/0 AS id';
+  FOREACH cmd IN ARRAY ARRAY[
+    'CREATE TEMP TABLE IF NOT EXISTS fresh WITH (catalogless) AS SELECT 1/0 AS id',
+    'EXPLAIN (FORMAT JSON) CREATE TEMP TABLE IF NOT EXISTS ce_heap WITH (catalogless) AS SELECT 1/0 AS id'
+  ] LOOP
+    BEGIN
+      EXECUTE cmd;
+      RAISE EXCEPTION 'accepted %', cmd;
+    EXCEPTION WHEN feature_not_supported THEN
+      IF SQLERRM NOT LIKE '%IF NOT EXISTS%' THEN RAISE; END IF;
+    END;
+  END LOOP;
+  FOREACH cmd IN ARRAY ARRAY[
+    'EXPLAIN ANALYZE CREATE TEMP TABLE IF NOT EXISTS cl_guard USING heap AS SELECT 1/0 AS id',
+    'CREATE TEMP SEQUENCE IF NOT EXISTS cl_guard',
+    'CREATE INDEX IF NOT EXISTS cl_guard ON cl_other(id)'
+  ] LOOP
+    BEGIN
+      EXECUTE cmd;
+      RAISE EXCEPTION 'accepted %', cmd;
+    EXCEPTION WHEN duplicate_table THEN NULL;
+    END;
+  END LOOP;
   IF (SELECT id FROM cl_guard) IS DISTINCT FROM 91
-     OR (SELECT id FROM pg_temp.cl_guard) IS DISTINCT FROM 7
-     OR (SELECT sum(id) FROM ce_heap) IS DISTINCT FROM 6
-     OR to_regclass('pg_temp.ce_heap') IS NULL THEN
-    RAISE EXCEPTION 'IF NOT EXISTS changed the original relation or its rows';
+     OR (SELECT id FROM pg_temp.cl_guard) IS DISTINCT FROM 7 THEN
+    RAISE EXCEPTION 'creation attempt changed an existing relation';
   END IF;
 END $$;
--- Match core's structured output without ever planning SELECT 1/0.
-SET LOCAL client_min_messages = warning;
-DO $$
-DECLARE
-  fmt text;
-  heap_plan text;
-  actual text;
-BEGIN
-  FOREACH fmt IN ARRAY ARRAY['json', 'xml', 'yaml'] LOOP
-    EXECUTE format('EXPLAIN (FORMAT %s) CREATE TEMP TABLE IF NOT EXISTS ce_heap USING heap AS SELECT 1/0 AS id', fmt)
-      INTO STRICT heap_plan;
-    EXECUTE format('EXPLAIN (FORMAT %s) CREATE TEMP TABLE IF NOT EXISTS ce_heap WITH (catalogless) AS SELECT 1/0 AS id', fmt)
-      INTO STRICT actual;
-    IF actual IS DISTINCT FROM heap_plan THEN
-      RAISE EXCEPTION 'wrong % output for skipped catalogless CTAS', fmt;
-    END IF;
-    EXECUTE format('EXPLAIN (ANALYZE, FORMAT %s) CREATE TEMP TABLE IF NOT EXISTS cl_guard USING heap AS SELECT 1/0 AS id', fmt)
-      INTO STRICT actual;
-    IF actual IS DISTINCT FROM heap_plan THEN
-      RAISE EXCEPTION 'wrong % output for skipped heap CTAS', fmt;
-    END IF;
-  END LOOP;
-END $$;
-RESET client_min_messages;
 RESET search_path;
 SAVEPOINT forbidden_copy;
 COPY cl_guard TO STDOUT;

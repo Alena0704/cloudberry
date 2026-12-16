@@ -68,7 +68,6 @@ typedef struct TempResultEntry
 	SubTransactionId drop_subid;	/* invalid while visible */
 	int64		rowcount;		/* QD: global row count; QE: local count */
 
-	off_t		end;			/* local byte offset after the last marker */
 	TempResultWriter *writer;	/* present only on a writer QE or utility
 								 * backend */
 	bool		creating;		/* initial CTAS has not finished */
@@ -97,7 +96,7 @@ extern void TempResultPublish(TempResultEntry *entry, int64 rowcount);
 extern void TempResultStorageInit(void);
 extern TempResultStream *TempResultCreateWriter(TempResultEntry *entry);
 extern void TempResultWriteTuple(TempResultStream *stream, uint32 len, const void *body);
-extern void TempResultFinishWriter(TempResultEntry *entry, TempResultStream *stream);
+extern void TempResultFinishWriter(TempResultStream *stream);
 extern void TempResultCloseWriter(TempResultEntry *entry);
 extern TempResultStream *TempResultOpenReader(int32 vid);
 extern void TempResultRead(TempResultStream *stream, void *data, size_t size);

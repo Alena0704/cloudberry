@@ -544,7 +544,7 @@ write_exec(CustomScanState *css)
 		write_row(state, slot);
 		count++;
 	}
-	TempResultFinishWriter(state->entry, state->store);
+	TempResultFinishWriter(state->store);
 	state->store = NULL;
 	TempResultPublish(state->entry, count);
 	css->ss.ps.state->es_processed += count;
