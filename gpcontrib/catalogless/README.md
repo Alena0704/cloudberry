@@ -21,6 +21,10 @@ Use `catalogless` to materialize intermediate query results in one
 Cloudberry session. For example, an ETL job can split a large join into
 several statements and read the output of one stage in the next.
 
+Each stage writes its rows once, during `CREATE TABLE AS` (CTAS).
+The extension stores rows sequentially in a single format. It buffers
+file I/O and returns one row per executor call.
+
 Each result keeps its metadata in memory and its rows in segment workfiles.
 Creating and dropping a result adds no per-table rows to `pg_class`,
 `pg_attribute`, `pg_type` or `pg_depend` on the coordinator or segments.
@@ -49,7 +53,7 @@ CREATE EXTENSION catalogless;
 ## Lifetime
 
 A catalogless table is a **read-only result**. Supply all its rows in
-`CREATE TEMP TABLE ... WITH (catalogless) AS SELECT ...` (CTAS). To process
+`CREATE TEMP TABLE ... WITH (catalogless) AS SELECT ...`. To process
 data in stages, create another result from the previous one. You can also
 use it as the source of an `INSERT` into an ordinary table.
 
@@ -130,6 +134,16 @@ When joining the two tables, give them distinct aliases. Qualify columns
 with the alias or table name. Three-part column references such as
 `pg_temp.stage.id` are unsupported.
 
+For example, suppose a read-only `stage` contains 7 and an ordinary
+`public.stage` contains 99. With the default search path, the parser
+checks the target and the source independently.
+
+| Statement | Effect |
+| --- | --- |
+| `SELECT id FROM stage` | Reads 7 from the session result |
+| `INSERT INTO stage VALUES (2)` | Fails before planning with `0A000`. The permanent table still contains only 99 |
+| `INSERT INTO public.stage SELECT id FROM stage` | Reads 7 from the session result and inserts it into the permanent table |
+
 **A catalogless table has no relation OID.** Both `regclass` and
 `to_regclass()` search the catalogs. Assuming the default search path and
 a catalogless `stage`, the following lookups can differ from `FROM stage`.
@@ -205,15 +219,21 @@ pins that version of the table until it closes or materializes its rows.
 
 ### Row storage and memory
 
-The row stream stores each complete `MinimalTuple` once. Its first word
-gives the length in bytes. A zero length ends the stream, even for an
-empty result. Rows may span I/O buffers and file components.
+Each segment writer stores complete `MinimalTuple` records in sequence.
+The first four bytes of each tuple hold its total length. A zero length
+ends the stream, including an empty one.
 
 The writer flattens external TOAST values and fills missing attributes
-before storing a tuple. The reader reuses an aligned buffer and lends the
-tuple to the scan slot until the next clear. Whole-row expressions such as
-`row_to_json(s)` use the executor's composite Datum conversion in per-tuple
-memory. Consumers retaining a row must copy or materialize it.
+before storing a tuple. It flushes its `BLCKSZ`-byte I/O buffer when full
+and once more at the end of the stream if any bytes remain. Several small
+rows can share a single write. A large row can span buffers or even file
+components.
+
+The reader refills its own I/O buffer as needed. It reads the length,
+assembles one tuple in a reusable aligned buffer and lends it to the
+scan slot until the next clear. Consumers retaining a row must copy or
+materialize it. Whole-row expressions such as `row_to_json(s)` use the
+executor's composite Datum conversion in per-tuple memory.
 
 ### Transaction boundaries
 
@@ -259,10 +279,12 @@ uses this set to count the producers of a runtime filter.
 
 ## How a query reaches the files
 
-1. **Resolve the name.** At preload time the extension registers a
-   `ParseRelationHooks` provider. The parser checks visible CTEs and
-   query-local ephemeral named relations before consulting providers for a
-   `FROM` item. Providers run in reverse registration order. For an
+1. **Resolve the name.** At preload time the extension registers
+   `resolve_from` as its parser callback through `ParseRelationHooks`.
+   This single provider checks the session registry for all results.
+   The parser checks visible CTEs and query-local ephemeral named
+   relations before consulting providers for a `FROM` item. Providers
+   run in reverse registration order. For an
    unqualified name in the session registry, `temp_namespace_first()`
    checks the effective search path for an earlier catalog relation.
 2. **Describe the columns.** For a match, `resolveFrom` supplies a new
@@ -275,8 +297,10 @@ uses this set to count the producers of a runtime filter.
    function or its schema changes.
 3. **Choose the scan.** The marker declares `EXECUTE ON ANY`. The
    PostgreSQL planner invokes `CataloglessSetRelPathlist`, which checks the
-   ID and tuple descriptor and supplies a custom path with the stored
-   distribution policy. The resulting `CataloglessRead` reads local files.
+   ID and tuple descriptor and replaces the function access path with a
+   custom path carrying the stored distribution policy. The planner builds
+   `CataloglessRead` from that path. The marker function never runs in
+   this plan. The scan reads the local files directly.
    For a distributed input, filters that need parameters from the outer
    query run above the Motion.
 4. **Execute the plan.** Before dispatch, the executor hook verifies the
@@ -348,4 +372,6 @@ and prints medians to stderr. JSON contains the individual samples. It times
 aggregates, CTAS from a heap, CTAS with a projection and a copy from another
 catalogless result. Source setup and DROP are outside the measured interval.
 
-Row streams use a buffer of `BLCKSZ` bytes.
+Compare `count(*)` and `count(r.*)` on the same input to see the cost
+of a query that requests a composite value. The timings cover the entire
+statement, including any differences in plan shape.
