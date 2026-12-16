@@ -224,7 +224,7 @@ CREATE TEMP TABLE cl_failed_scan WITH (catalogless) AS SELECT 1 AS id DISTRIBUTE
 SAVEPOINT scan_error;
 DECLARE cl_error_cursor CURSOR FOR SELECT 1 / (id - id) FROM cl_failed_scan;
 FETCH ALL FROM cl_error_cursor;
-ERROR:  division by zero  (seg1 slice1 127.0.0.1:32996 pid=66804)
+ERROR:  division by zero  (seg1 slice1 127.0.0.1:33787 pid=17925)
 ROLLBACK TO scan_error;
 RELEASE scan_error;
 DROP TABLE cl_failed_scan;
@@ -297,17 +297,17 @@ RELEASE validation;
 CREATE TEMP TABLE cl_readonly WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED RANDOMLY;
 SAVEPOINT dml;
 INSERT INTO cl_readonly VALUES (2);
-ERROR:  cannot modify relation "cl_readonly" provided by an extension
+ERROR:  relation "cl_readonly" does not exist
 LINE 1: INSERT INTO cl_readonly VALUES (2);
                     ^
 ROLLBACK TO dml;
 UPDATE cl_readonly SET id=2;
-ERROR:  cannot modify relation "cl_readonly" provided by an extension
+ERROR:  relation "cl_readonly" does not exist
 LINE 1: UPDATE cl_readonly SET id=2;
                ^
 ROLLBACK TO dml;
 DELETE FROM cl_readonly;
-ERROR:  cannot modify relation "cl_readonly" provided by an extension
+ERROR:  relation "cl_readonly" does not exist
 LINE 1: DELETE FROM cl_readonly;
                     ^
 ROLLBACK TO dml;
@@ -321,9 +321,13 @@ DETAIL:  Catalogless temp tables support SELECT and DROP TABLE.
 ROLLBACK TO dml;
 CREATE TEMP VIEW cl_view AS SELECT * FROM cl_readonly;
 ERROR:  catalog objects cannot reference catalogless temp tables
+LINE 1: CREATE TEMP VIEW cl_view AS SELECT * FROM cl_readonly;
+                                                  ^
 ROLLBACK TO dml;
 SELECT * FROM cl_readonly FOR UPDATE;
 ERROR:  SELECT FOR UPDATE/SHARE cannot be applied to a catalogless temp table
+LINE 1: SELECT * FROM cl_readonly FOR UPDATE;
+                      ^
 ROLLBACK TO dml;
 RELEASE dml;
 SELECT * FROM cl_readonly;

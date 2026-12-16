@@ -57,9 +57,10 @@ A catalogless table is a **read-only result**. Supply all its rows in
 data in stages, create another result from the previous one. You can also
 use it as the source of an `INSERT` into an ordinary table.
 
-An `INSERT`, `UPDATE`, `DELETE` or `MERGE` targeting a catalogless name
-fails with SQLSTATE `0A000`. This includes prepared statements. If a
-permanent table has the same name, qualify it explicitly to write to it.
+Modification targets use catalog lookup. When a catalogless result is
+the only object called `stage`, `INSERT INTO stage` fails with SQLSTATE
+`42P01`. When `public.stage` is visible, the same statement writes to it.
+The same rule applies to `UPDATE`, `DELETE` and `MERGE`.
 
 A superuser can enable creation with `SET catalogless.enable = on`. Disabling
 creation leaves existing results accessible. A CTAS with `WITH (catalogless)`
@@ -127,22 +128,24 @@ An existing `public.stage` does not prevent creation of a temporary
 index or sequence would reuse a catalogless name, even with `IF NOT EXISTS`.
 Ordinary objects with no such conflict follow the usual Cloudberry rules.
 
-With the default search path, `FROM stage` reads the temporary table.
-With `search_path = public, pg_temp`, it reads `public.stage` first if
-that table exists. Use `pg_temp.stage` or `public.stage` to choose explicitly.
-When joining the two tables, give them distinct aliases. Qualify columns
-with the alias or table name. Three-part column references such as
+**A visible catalog relation always takes precedence over a catalogless
+result.** The catalog lookup follows `search_path`. Even with
+`pg_temp, public`, a catalog entry for `public.stage` wins over a
+catalogless `stage`. Use `pg_temp.stage` to select the session result.
+Qualify columns with an alias. Three-part column names such as
 `pg_temp.stage.id` are unsupported.
 
-For example, suppose a read-only `stage` contains 7 and an ordinary
-`public.stage` contains 99. With the default search path, the parser
-checks the target and the source independently.
+Suppose `pg_temp.stage` contains 7 and `public.stage` contains 99.
+Each example starts with both tables present.
 
 | Statement | Effect |
 | --- | --- |
-| `SELECT id FROM stage` | Reads 7 from the session result |
-| `INSERT INTO stage VALUES (2)` | Fails before planning with `0A000`. The permanent table still contains only 99 |
-| `INSERT INTO public.stage SELECT id FROM stage` | Reads 7 from the session result and inserts it into the permanent table |
+| `SELECT id FROM stage` | Reads 99 |
+| `SELECT id FROM pg_temp.stage` | Reads 7 |
+| `INSERT INTO stage VALUES (2)` | Adds 2 to the permanent table |
+| `INSERT INTO public.stage SELECT id FROM pg_temp.stage` | Copies 7 into the permanent table |
+| `DROP TABLE stage` | **Drops the permanent table** |
+| `DROP TABLE pg_temp.stage` | Removes only the session result |
 
 **A catalogless table has no relation OID.** Both `regclass` and
 `to_regclass()` search the catalogs. Assuming the default search path and
@@ -170,10 +173,8 @@ inside that function can return 99 or fail. This also applies to saved
 SPI plans. Pass the values from the outer query to the function. Qualify
 ordinary tables explicitly in segment-side SQL, including write targets.
 
-`gp_dist_random` requires a catalog relation. If `stage` resolves to a
-catalogless table, `gp_dist_random('stage')` raises an error. Specify
-`gp_dist_random('public.stage')` to scan a permanent namesake on the
-segments, or use `FROM stage` to read the catalogless table.
+`gp_dist_random` always requires a catalog relation. A missing catalog
+name raises `42P01`. Use `FROM pg_temp.stage` to read a session result.
 
 A row lock on a named catalogless table fails during analysis, including
 inside a CTE or an INSERT source. In a join, use `FOR UPDATE OF h` to lock
@@ -281,12 +282,12 @@ uses this set to count the producers of a runtime filter.
 
 1. **Resolve the name.** At preload time the extension registers
    `resolve_from` as its parser callback through `ParseRelationHooks`.
-   This single provider checks the session registry for all results.
-   The parser checks visible CTEs and query-local ephemeral named
-   relations before consulting providers for a `FROM` item. Providers
-   run in reverse registration order. For an
-   unqualified name in the session registry, `temp_namespace_first()`
-   checks the effective search path for an earlier catalog relation.
+   The parser tries visible CTEs and query-local ephemeral named
+   relations, then looks up the name in the catalog. A catalog miss
+   invokes providers in reverse registration order. A valid OID goes
+   directly to the table open code. Errors opening that table or checking
+   privileges never redirect a query to the session result.
+
 2. **Describe the columns.** For a match, `resolveFrom` supplies a new
    `RangeFunction`. For example, `FROM stage AS s` with a single integer
    column can become
@@ -310,17 +311,20 @@ uses this set to count the producers of a runtime filter.
    Plain `EXPLAIN` shows the source plan without registering a target.
    `EXPLAIN ANALYZE` rejects a catalogless CTAS.
 
-For modification targets and `gp_dist_random`, the parser requests only
-a name check. A match stops the operation before it opens a hidden catalog
-table. A CTE can hide a source name but cannot hide a modification target.
+Modification targets and `gp_dist_random` bypass the provider. A CTE
+can hide a source name but cannot hide a modification target.
+
 The extension also rejects stored references to the marker. It checks views
 during analysis and inspects `pg_depend` for rules, policies and functions
 in the object access hook. A saved call could match another session's
 result with the same virtual ID and name. The planner replaces the call
 with a custom scan before the function body can check it.
 
-When a binding changes, the coordinator calls `ResetPlanCache()` so a
-prepared statement resolves the original name again.
+A prepared statement may have resolved a name before a catalog table
+existed. The coordinator records the `RELNAMENSP` hashes of potential
+matches in a fixed-size bitmap. A matching invalidation resets cached plans
+so the next execution resolves the name again. A hash collision can cause
+an extra reset. Changes to the session registry also reset cached plans.
 
 ## Regression tests
 
@@ -331,7 +335,7 @@ cluster with the matching server binaries on `PATH`. Install
 creates the extension in the test database.
 
 `catalogless_readonly` checks that direct, prepared and coordinator-side SPI
-writes cannot modify a result or a hidden catalog table. The session test covers
+writes use catalog tables and leave session results intact. The session test covers
 autocommit, prepared statements, savepoints, full rollback, commit actions,
 held cursors across commit, DISCARD with a live reader and rejection
 of user-issued PREPARE TRANSACTION. The workfile test checks retained byte

@@ -28,25 +28,21 @@ LOAD :'provider';
 
 DO $$
 BEGIN
-  BEGIN
-    INSERT INTO pr_read VALUES (42);
-    RAISE EXCEPTION 'the second provider allowed INSERT';
-  EXCEPTION WHEN feature_not_supported THEN
-    IF SQLERRM <> 'cannot modify relation "pr_read" provided by an extension' THEN RAISE; END IF;
-  END;
-  IF (SELECT array_agg(i ORDER BY i) FROM public.pr_read) IS DISTINCT FROM ARRAY[99]
-     OR (SELECT array_agg(i ORDER BY i) FROM pr_read) IS DISTINCT FROM ARRAY[7]
-     OR (SELECT array_agg(i) FROM pr_shared) IS DISTINCT FROM ARRAY[99] THEN
-    RAISE EXCEPTION 'a parser provider hid another provider or redirected the INSERT';
+  INSERT INTO pr_read VALUES (42);
+  IF (SELECT array_agg(i ORDER BY i) FROM pr_read) IS DISTINCT FROM ARRAY[42,99]
+     OR (SELECT array_agg(i) FROM pg_temp.pr_read) IS DISTINCT FROM ARRAY[7]
+     OR (SELECT array_agg(i ORDER BY i) FROM pr_shared) IS DISTINCT FROM ARRAY[42,99] THEN
+    RAISE EXCEPTION 'a provider overrode a catalog table';
   END IF;
-
+  DROP TABLE public.pr_read;
+  IF (SELECT array_agg(i) FROM pr_read) IS DISTINCT FROM ARRAY[7] THEN
+    RAISE EXCEPTION 'missing catalogless fallback';
+  END IF;
   BEGIN
     DELETE FROM pr_read;
-    RAISE EXCEPTION 'the second provider allowed DELETE';
-  EXCEPTION WHEN feature_not_supported THEN
-    IF SQLERRM <> 'cannot modify relation "pr_read" provided by an extension' THEN RAISE; END IF;
+    RAISE EXCEPTION 'a provider accepted DELETE';
+  EXCEPTION WHEN undefined_table THEN NULL;
   END;
-
   BEGIN
     PERFORM * FROM pr_read FOR SHARE;
     RAISE EXCEPTION 'a second provider bypassed the row lock check';

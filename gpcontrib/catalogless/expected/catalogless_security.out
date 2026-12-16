@@ -73,7 +73,7 @@ BEGIN
   BEGIN
     INSERT INTO cr_result VALUES (11, 'not owner');
     RAISE EXCEPTION 'inserting into another role''s result was allowed';
-  EXCEPTION WHEN feature_not_supported THEN NULL;
+  EXCEPTION WHEN undefined_table THEN NULL;
   END;
   BEGIN
     EXECUTE 'DROP TABLE cr_result';
@@ -227,7 +227,11 @@ BEGIN
     BEGIN
       EXECUTE query;
       RAISE EXCEPTION 'catalog operation unexpectedly accepted: %', query;
-    EXCEPTION WHEN feature_not_supported THEN NULL;
+    EXCEPTION
+      WHEN undefined_table THEN
+        IF query NOT LIKE 'UPDATE %' THEN RAISE; END IF;
+      WHEN feature_not_supported THEN
+        IF query LIKE 'UPDATE %' THEN RAISE; END IF;
     END;
   END LOOP;
   IF (SELECT count(*) FROM scope_result0) <> 1 THEN

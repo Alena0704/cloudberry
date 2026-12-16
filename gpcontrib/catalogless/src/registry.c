@@ -46,9 +46,11 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/plancache.h"
+#include "utils/syscache.h"
 
 /*
  * GUC: defined here, registered in _PG_init.  Superuser-only kill-switch
@@ -81,6 +83,36 @@ static void forget_entry(TempResultEntry *entry);
 static void TempResultExit(int code, Datum arg);
 static void TempResultReleaseQueryRef(void *arg);
 
+/*
+ * A prepared FROM item may become a catalog relation even though the old
+ * plan has no dependency on its OID. Remember the RELNAMENSP keys that
+ * could supersede a session name. A collision only causes an extra reset.
+ * No catalog access or allocation is needed in the invalidation callback.
+ */
+static uint64 watched_names[512];	/* 4 KiB per backend, one bit per hash bucket */
+
+static inline uint64 *
+watch_word(uint32 hashvalue)
+{
+	return &watched_names[(hashvalue / 64) % lengthof(watched_names)];
+}
+
+static inline uint64
+watch_bit(uint32 hashvalue)
+{
+	return UINT64CONST(1) << (hashvalue % 64);
+}
+
+static void
+catalog_name_change(Datum arg, int cacheid, uint32 hashvalue)
+{
+	if (hashvalue == 0 || (*watch_word(hashvalue) & watch_bit(hashvalue)))
+	{
+		MemSet(watched_names, 0, sizeof(watched_names));
+		ResetPlanCache();
+	}
+}
+
 void
 TempResultEnsureHash(void)
 {
@@ -99,6 +131,8 @@ TempResultEnsureHash(void)
 
 	if (!tempResultXactCbRegistered)
 	{
+		if (Gp_role != GP_ROLE_EXECUTE)
+			CacheRegisterSyscacheCallback(RELNAMENSP, catalog_name_change, (Datum) 0);
 		before_shmem_exit(TempResultExit, 0);
 		RegisterXactCallback(TempResultXactCallback, NULL);
 		RegisterSubXactCallback(TempResultSubXactCallback, NULL);
@@ -191,11 +225,12 @@ TempResultLookupId(const char *name, int32 vid)
 }
 
 /*
- * Only check the effective search path after finding a session result.
- * An ordinary relation in an earlier schema takes precedence over pg_temp.
+ * An override search path may exclude the temporary schema entirely.
+ * For a FROM item the parser has already checked every catalog namespace.
+ * Utility statements do their own lookup only on a session name match.
  */
 static bool
-temp_namespace_first(const char *name)
+session_name_visible(const char *name, bool catalog_checked)
 {
 	List	   *path = fetch_search_path(true);
 	ListCell   *lc;
@@ -206,25 +241,32 @@ temp_namespace_first(const char *name)
 		Oid			nsp = lfirst_oid(lc);
 
 		if (isTempNamespace(nsp))
-		{
 			visible = true;
+
+		if (catalog_checked)
+		{
+			uint32		hashvalue;
+
+			hashvalue = GetSysCacheHashValue2(RELNAMENSP, CStringGetDatum(name),
+											  ObjectIdGetDatum(nsp));
+			*watch_word(hashvalue) |= watch_bit(hashvalue);
+		}
+		else if (OidIsValid(get_relname_relid(name, nsp)))
+		{
+			visible = false;
 			break;
 		}
-		if (OidIsValid(get_relname_relid(name, nsp)))
-			break;
 	}
 	list_free(path);
 	return visible;
 }
 
 /*
- * Resolve a RangeVar as a reference to a catalogless temp table.
- *
- * Both pg_temp and the actual name of this session's temporary schema are
- * valid.  An unqualified name must resolve to the temporary namespace first.
+ * A FROM provider sees only catalog misses. Utility commands resolve their
+ * own targets, so they must also respect visible catalog relations.
  */
 TempResultEntry *
-TempResultResolve(const RangeVar *rv)
+TempResultResolve(const RangeVar *rv, bool catalog_checked)
 {
 	TempResultEntry *entry;
 
@@ -244,7 +286,7 @@ TempResultResolve(const RangeVar *rv)
 		if (!isTempNamespace(LookupExplicitNamespace(rv->schemaname, true)))
 			return NULL;
 	}
-	else if (!temp_namespace_first(rv->relname))
+	else if (!session_name_visible(rv->relname, catalog_checked))
 		return NULL;
 
 	return entry;
@@ -451,7 +493,7 @@ TempResultResolveDrop(DropStmt *stmt)
 	foreach(lc, stmt->objects)
 	{
 		RangeVar   *rv = makeRangeVarFromNameList(lfirst(lc));
-		TempResultEntry *entry = TempResultResolve(rv);
+		TempResultEntry *entry = TempResultResolve(rv, false);
 
 		if (entry != NULL)
 			TempResultCheckCanDrop(entry);

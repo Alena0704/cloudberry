@@ -21,20 +21,22 @@ INSERT INTO public.cr_stage VALUES (1, 0);
 CREATE TEMP TABLE cr_stage WITH (catalogless) AS
   SELECT 1 AS i, 7 AS x DISTRIBUTED BY (i);
 
--- Catalog lookups keep their OID semantics. Segment scans must never
--- read a hidden namesake implicitly. An explicit schema still works.
+-- The catalog table wins, including for gp_dist_random and views.
 SAVEPOINT names;
+SELECT x FROM cr_stage;
+SELECT x FROM pg_temp.cr_stage;
 SELECT x FROM gp_dist_random('cr_stage');
+CREATE VIEW cr_hidden AS SELECT x FROM gp_dist_random('cr_stage');
+SELECT x FROM cr_hidden;
 ROLLBACK TO names;
--- Name-only lookup must precede stored-definition and access checks.
-CREATE VIEW cr_hidden AS SELECT x
-  FROM gp_dist_random('cr_stage');
+SELECT x FROM gp_dist_random('pg_temp.cr_stage');
 ROLLBACK TO names;
 SELECT x FROM gp_dist_random('public.cr_stage');
 SELECT 'cr_stage'::regclass = 'public.cr_stage'::regclass AS same_oid;
 SELECT pg_relation_size('cr_stage') = pg_relation_size('public.cr_stage') AS same_size,
        has_table_privilege('cr_stage','SELECT') = has_table_privilege('public.cr_stage','SELECT') AS same_priv;
-SET LOCAL search_path = public, pg_temp;
+SET LOCAL search_path = pg_temp, public;
+SELECT x FROM cr_stage;
 SELECT x FROM gp_dist_random('cr_stage');
 ROLLBACK TO names;
 RELEASE names;
@@ -42,17 +44,17 @@ RELEASE names;
 -- Reject locks on named sources at every query level.
 SAVEPOINT locks;
 WITH locked AS (
-  SELECT * FROM cr_stage FOR UPDATE
+  SELECT * FROM pg_temp.cr_stage FOR UPDATE
 ) SELECT * FROM locked;
 ROLLBACK TO locks;
 INSERT INTO public.cr_stage SELECT * FROM pg_temp.cr_stage FOR SHARE;
 ROLLBACK TO locks;
-INSERT INTO public.cr_stage SELECT * FROM cr_stage FOR NO KEY UPDATE;
+INSERT INTO public.cr_stage SELECT * FROM pg_temp.cr_stage FOR NO KEY UPDATE;
 ROLLBACK TO locks;
-SELECT * FROM (SELECT * FROM cr_stage FOR KEY SHARE) sub;
+SELECT * FROM (SELECT * FROM pg_temp.cr_stage FOR KEY SHARE) sub;
 ROLLBACK TO locks;
 PREPARE cr_lock(int) AS INSERT INTO public.cr_stage
-  SELECT * FROM cr_stage WHERE i = $1 FOR UPDATE;
+  SELECT * FROM pg_temp.cr_stage WHERE i = $1 FOR UPDATE;
 ROLLBACK TO locks;
 RELEASE locks;
 
@@ -60,12 +62,13 @@ RELEASE locks;
 SELECT * FROM catalogless.catalogless_scan(1, 'cr_stage') f(i int, x int) FOR SHARE;
 -- Ordinary functions stay usable. A lock on h does not apply to s.
 SELECT i FROM generate_series(1, 1) g(i) FOR SHARE;
-SELECT s.x FROM public.cr_stage h JOIN cr_stage s ON h.i = s.i FOR UPDATE OF h;
+SELECT s.x FROM public.cr_stage h JOIN pg_temp.cr_stage s ON h.i = s.i FOR UPDATE OF h;
 
 -- The CTE hides the source name, but cannot be the modification target.
 SAVEPOINT shadow;
 WITH cr_stage AS (SELECT 2 AS i, 8 AS x)
 INSERT INTO cr_stage SELECT * FROM cr_stage;
+SELECT * FROM public.cr_stage ORDER BY i;
 ROLLBACK TO shadow;
 RELEASE shadow;
 SELECT * FROM cr_stage ORDER BY i;
@@ -73,21 +76,20 @@ WITH cr_stage AS (SELECT 3 AS i)
 SELECT r.a, r.b, c.i FROM pg_temp.cr_stage r(a, b)
 JOIN LATERAL (SELECT i FROM cr_stage WHERE i > r.a) c ON true ORDER BY r.a;
 
--- A permanent target can read a catalogless source. Never fall through
--- to the permanent table for an unsupported, shadowed target.
-MERGE INTO public.cr_stage t USING cr_stage s ON t.i = s.i
+-- The explicit schema identifies which side must use the session result.
+MERGE INTO cr_stage t USING pg_temp.cr_stage s ON t.i = s.i
   WHEN MATCHED THEN UPDATE SET x = s.x
   WHEN NOT MATCHED THEN INSERT (i, x) VALUES (s.i, s.x);
 SELECT * FROM public.cr_stage ORDER BY i;
 SAVEPOINT guard;
-MERGE INTO cr_stage t USING public.cr_stage s ON t.i = s.i
+MERGE INTO pg_temp.cr_stage t USING public.cr_stage s ON t.i = s.i
   WHEN MATCHED THEN UPDATE SET x = 0;
 ROLLBACK TO guard;
 SELECT * FROM public.cr_stage ORDER BY i;
 
 -- Reanalysis must start from the original argument list and aliases.
 PREPARE cr_select(int) AS WITH src AS (SELECT $1 AS k)
-  SELECT v.a + src.k, v.b FROM cr_stage v(a,b), src;
+  SELECT v.a + src.k, v.b FROM pg_temp.cr_stage v(a,b), src;
 EXECUTE cr_select(10);
 SELECT * FROM cr_stage ORDER BY i;
 DROP TABLE pg_temp.cr_stage;

@@ -81,7 +81,7 @@ extern bool TempResultHasEntries(void);
 extern TempResultEntry *TempResultLookup(const char *name);
 extern void TempResultCheckOwner(const TempResultEntry *entry);
 extern TempResultEntry *TempResultLookupId(const char *name, int32 vid);
-extern TempResultEntry *TempResultResolve(const RangeVar *rv);
+extern TempResultEntry *TempResultResolve(const RangeVar *rv, bool catalog_checked);
 extern TempResultEntry *TempResultRegister(const char *name, int32 vid,
 										   TupleDesc tupdesc, GpPolicy *policy, OnCommitAction oncommit);
 extern List *TempResultResolveDrop(DropStmt *stmt);

@@ -253,7 +253,7 @@ call_utility(PlannedStmt *stmt, const char *text, bool readOnly,
 static void
 check_target(RangeVar *rv)
 {
-	if (rv && TempResultResolve(rv))
+	if (rv && TempResultResolve(rv, false))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("\"%s\" is a catalogless temp table", rv->relname),
 						errdetail("Catalogless temp tables support SELECT and DROP TABLE.")));

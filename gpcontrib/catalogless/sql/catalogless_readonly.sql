@@ -18,11 +18,21 @@
 SET optimizer = off;
 SET catalogless.enable = on;
 BEGIN;
--- Prepare a write to a real table before its name is shadowed.
+-- Prepare a write to a real table before creating a session namesake.
 CREATE TABLE public.ci(id int) DISTRIBUTED BY (id);
 PREPARE ci_cached(int) AS INSERT INTO ci VALUES ($1);
 EXECUTE ci_cached(1);
 CREATE TEMP TABLE ci WITH (catalogless) AS SELECT 7 AS id DISTRIBUTED BY (id);
+-- Both a fresh write and a prepared one still use the catalog.
+SAVEPOINT catalog_target;
+INSERT INTO ci VALUES (2);
+EXECUTE ci_cached(3);
+SELECT array_agg(id ORDER BY id) FROM ci;
+SELECT id FROM pg_temp.ci;
+ROLLBACK TO catalog_target;
+-- With only the session result left, all write targets are missing.
+SAVEPOINT no_catalog;
+DROP TABLE public.ci;
 SAVEPOINT writes;
 INSERT INTO ci VALUES (2);
 ROLLBACK TO writes;
@@ -47,20 +57,20 @@ BEGIN
   BEGIN
     INSERT INTO ci VALUES (8);
     RAISE EXCEPTION 'SPI wrote to a read-only result';
-  EXCEPTION WHEN feature_not_supported THEN NULL;
+  EXCEPTION WHEN undefined_table THEN NULL;
   END;
   BEGIN
     EXECUTE 'INSERT INTO ci VALUES (9)';
     RAISE EXCEPTION 'dynamic SPI bypassed the name guard';
-  EXCEPTION WHEN feature_not_supported THEN NULL;
+  EXCEPTION WHEN undefined_table THEN NULL;
   END;
-  IF (SELECT array_agg(id) FROM ci) IS DISTINCT FROM ARRAY[7]
-     OR (SELECT array_agg(id) FROM public.ci) IS DISTINCT FROM ARRAY[1] THEN
+  IF (SELECT array_agg(id) FROM ci) IS DISTINCT FROM ARRAY[7] THEN
     RAISE EXCEPTION 'a rejected write changed a table';
   END IF;
 END $$;
 -- Reading a result to write a catalog table is still legal.
-INSERT INTO public.ci SELECT * FROM ci;
+ROLLBACK TO no_catalog;
+INSERT INTO public.ci SELECT * FROM pg_temp.ci;
 SELECT array_agg(id ORDER BY id) FROM public.ci;
 DROP TABLE pg_temp.ci;
 EXECUTE ci_cached(10);

@@ -167,7 +167,7 @@ CataloglessRTEEntry(RangeTblEntry *rte)
 static bool
 resolve_from(ParseState *pstate, const RangeVar *rv, Node **replacement)
 {
-	TempResultEntry *entry = TempResultResolve(rv);
+	TempResultEntry *entry = TempResultResolve(rv, true);
 	RangeFunction *rf;
 	FuncCall   *func;
 	A_Const    *id,
@@ -175,10 +175,6 @@ resolve_from(ParseState *pstate, const RangeVar *rv, Node **replacement)
 
 	if (!entry)
 		return false;
-
-	/* DML and gp_dist_random only need to know who owns the name. */
-	if (!replacement)
-		return true;
 
 	TempResultCheckOwner(entry);
 	if (getLockedRefname(pstate, rv->alias ? rv->alias->aliasname : rv->relname))
