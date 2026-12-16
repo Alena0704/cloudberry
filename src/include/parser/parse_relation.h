@@ -35,7 +35,7 @@
  *
  * Providers run before catalog lookup.  Honor qualification, privileges,
  * search_path and the position of pg_temp, including in SECURITY DEFINER
- * code.  RelationNameIsVisible() checks for earlier catalog relations.
+ * code. Check for an earlier catalog relation before claiming a name.
  * A replacement need not depend on the OID of the hidden relation.  Call
  * ResetPlanCache() when names are added, removed or rebound, including on
  * rollback, and when registration changes the meaning of cached queries.

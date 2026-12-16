@@ -90,7 +90,6 @@ extern Oid	RangeVarGetAndCheckCreationNamespace(RangeVar *relation,
 extern void RangeVarAdjustRelationPersistence(RangeVar *newRelation, Oid nspid);
 extern Oid	RelnameGetRelid(const char *relname);
 extern bool RelationIsVisible(Oid relid);
-extern bool RelationNameIsVisible(const char *relname, Oid relnamespace);
 
 extern Oid	TypenameGetTypid(const char *typname);
 extern Oid	TypenameGetTypidExtended(const char *typname, bool temp_ok);
