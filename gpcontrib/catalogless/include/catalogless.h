@@ -48,7 +48,6 @@ typedef struct TempResultStream TempResultStream;
 typedef struct TempResultWriter TempResultWriter;
 
 #define TEMPRESULT_MAX_ENTRIES 1024
-#define CATALOGLESS_FORMAT_VERSION 1
 
 /*
  * One entry per catalogless temp table, keyed by virtual id.
@@ -95,7 +94,7 @@ extern void TempResultRemove(const char *name, int32 vid);
 extern void TempResultPublish(TempResultEntry *entry, int64 rowcount);
 extern void TempResultStorageInit(void);
 extern TempResultStream *TempResultCreateWriter(TempResultEntry *entry);
-extern void TempResultWriteTuple(TempResultStream *stream, uint32 len, const void *body);
+extern void TempResultWriteTuple(TempResultStream *stream, MinimalTuple tuple);
 extern void TempResultFinishWriter(TempResultStream *stream);
 extern void TempResultCloseWriter(TempResultEntry *entry);
 extern TempResultStream *TempResultOpenReader(int32 vid);

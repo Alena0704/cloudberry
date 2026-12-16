@@ -16,8 +16,10 @@
  */
 
 /*
- * One interXact workfile per writer. A reader gang can be different from
- * the writer gang, so share only the pathname, never a VFD or an offset.
+ * Keep interXact VFDs open for as long as their bytes must count against
+ * temp_file_limit and workfile limits. FileSet files survive BufFileClose,
+ * but FileClose releases both charges. A reader gang opens the writer's
+ * paths read-only and never shares the writer's VFDs or offsets.
  * Each writer flushes the entire stream and its end marker before the
  * result becomes visible. Readers never see a partially written stream.
  */
@@ -38,12 +40,6 @@
 
 /* Match BufFile component size and workfile file-count limit semantics. */
 #define COMPONENT_SIZE ((off_t) 0x40000000)
-
-/* Allow a benchmark build to vary I/O size independently of heap pages. */
-#ifndef CATALOGLESS_BUFFER_SIZE
-#define CATALOGLESS_BUFFER_SIZE BLCKSZ
-#endif
-StaticAssertDecl(CATALOGLESS_BUFFER_SIZE > 0, "empty catalogless I/O buffer");
 
 typedef struct StoreKey
 {
@@ -76,7 +72,7 @@ struct TempResultStream
 	off_t		offset;
 	size_t		pos;
 	size_t		available;
-	char		buffer[CATALOGLESS_BUFFER_SIZE];
+	char		buffer[BLCKSZ];
 };
 
 static shmem_request_hook_type prev_request;
@@ -84,8 +80,6 @@ static shmem_startup_hook_type prev_startup;
 static HTAB *paths;
 static LWLock *paths_lock;
 static List *readers = NIL;
-
-static inline void write_bytes(TempResultStream *stream, const void *data, size_t size);
 
 static void
 request_storage(void)
@@ -219,14 +213,12 @@ TempResultStream *
 TempResultCreateWriter(TempResultEntry *entry)
 {
 	TempResultStream *stream;
-	uint32		version = CATALOGLESS_FORMAT_VERSION;
 
 	Assert(!entry->writer);
 	entry->writer = MemoryContextAllocZero(TopMemoryContext, sizeof(TempResultWriter));
 	entry->writer->session = store_session();
 	stream = palloc0(sizeof(*stream));
 	stream->target = entry;
-	write_bytes(stream, &version, sizeof(version));
 	return stream;
 }
 
@@ -265,24 +257,23 @@ write_bytes(TempResultStream *stream, const void *data, size_t size)
 
 	while (size > 0)
 	{
-		size_t		n = Min(size, CATALOGLESS_BUFFER_SIZE - stream->pos);
+		size_t		n = Min(size, BLCKSZ - stream->pos);
 
 		memcpy(stream->buffer + stream->pos, src, n);
 		stream->pos += n;
 		src += n;
 		size -= n;
-		if (stream->pos == CATALOGLESS_BUFFER_SIZE)
+		if (stream->pos == BLCKSZ)
 			flush_stream(stream);
 	}
 }
 
-/* Keep the compact on-disk representation, omitting MinimalTuple padding. */
+/* MinimalTuple starts with its length. A zero length is the end marker. */
 void
-TempResultWriteTuple(TempResultStream *stream, uint32 len, const void *body)
+TempResultWriteTuple(TempResultStream *stream, MinimalTuple tuple)
 {
-	Assert(len >= SizeofMinimalTupleHeader);
-	write_bytes(stream, &len, sizeof(len));
-	write_bytes(stream, body, len - MINIMAL_TUPLE_DATA_OFFSET);
+	Assert(tuple->t_len >= SizeofMinimalTupleHeader);
+	write_bytes(stream, tuple, tuple->t_len);
 }
 
 void
@@ -361,7 +352,7 @@ TempResultRead(TempResultStream *stream, void *data, size_t size)
 		if (stream->pos == stream->available)
 		{
 			off_t		offset = stream->offset % COMPONENT_SIZE;
-			size_t		amount = Min(CATALOGLESS_BUFFER_SIZE,
+			size_t		amount = Min(BLCKSZ,
 								 (size_t) (COMPONENT_SIZE - offset));
 			int			bytes;
 

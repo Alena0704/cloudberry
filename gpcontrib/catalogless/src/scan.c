@@ -22,6 +22,7 @@
 #include "cdb/cdbvars.h"
 #include "executor/executor.h"
 #include "funcapi.h"
+#include "lib/stringinfo.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
@@ -30,7 +31,6 @@
 #include "optimizer/planmain.h"
 #include "optimizer/restrictinfo.h"
 #include "parser/parsetree.h"
-#include "port/pg_bitutils.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 
@@ -40,9 +40,8 @@ typedef struct CataloglessState
 	CustomScanState css;
 	TempResultStream *store;
 	TempResultEntry *entry;
-	TupleDesc	row_desc;
-	char	   *row;
-	Size		row_capacity;
+	TupleTableSlot *whole_row;
+	StringInfoData buffer;		/* aligned and reused until the next scan call */
 	bool		finished;
 } CataloglessState;
 
@@ -117,6 +116,7 @@ read_begin(CustomScanState *css, EState *estate, int eflags)
 	CataloglessState *state = (CataloglessState *) css;
 	MemoryContextCallback *callback = MemoryContextAlloc(estate->es_query_cxt, sizeof(*callback));
 
+	initStringInfo(&state->buffer);
 	if (intVal(lfourth(plan->custom_private)))
 	{
 		TupleDesc	scan_desc = css->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
@@ -125,7 +125,8 @@ read_begin(CustomScanState *css, EState *estate, int eflags)
 
 		for (i = 1; i <= row_desc->natts; i++)
 			TupleDescCopyEntry(row_desc, i, scan_desc, i);
-		state->row_desc = BlessTupleDesc(row_desc);
+		state->whole_row = ExecInitExtraTupleSlot(estate, BlessTupleDesc(row_desc),
+													 &TTSOpsMinimalTuple);
 	}
 	if (Gp_role != GP_ROLE_EXECUTE)
 		TempResultLookupId(strVal(linitial(plan->custom_private)), intVal(lsecond(plan->custom_private)));
@@ -134,67 +135,23 @@ read_begin(CustomScanState *css, EState *estate, int eflags)
 	MemoryContextRegisterResetCallback(estate->es_query_cxt, callback);
 }
 
-/*
- * Readers lend this aligned storage to a slot until its next clear. Writers
- * use it for projected rows. No old bytes are needed when growing it.
- */
-static inline char *
-row_buffer(CataloglessState *state, Size size)
+/* The length word belongs to the tuple itself. */
+static inline MinimalTuple
+read_row(CataloglessState *state)
 {
-	if (unlikely(size > state->row_capacity))
-	{
-		MemoryContext context = state->css.ss.ps.state->es_query_cxt;
-		Size		capacity;
+	uint32		len;
+	MinimalTuple tuple;
 
-		if (!AllocSizeIsValid(size))
-			elog(ERROR, "invalid catalogless row size %zu", size);
-		/* Avoid rounding a large value up by hundreds of megabytes. */
-		if (size > 1024 * 1024)
-			capacity = Min(TYPEALIGN(1024 * 1024, size), MaxAllocSize);
-		else
-			capacity = pg_nextpower2_size_t(size);
-
-		/* Release the old row first and leave an empty buffer on OOM. */
-		if (state->row)
-		{
-			pfree(state->row);
-			state->row = NULL;
-			state->row_capacity = 0;
-		}
-		state->row = MemoryContextAlloc(context, capacity);
-		state->row_capacity = capacity;
-		/* MinimalTuple padding is omitted from the stream. */
-		memset(state->row, 0, MINIMAL_TUPLE_DATA_OFFSET);
-	}
-	return state->row;
-}
-
-/*
- * Whole-row references need a composite Datum as the last virtual column.
- * The file contains the shared suffix of a minimal and a heap tuple. Read
- * it directly behind a Datum header and deform into the output slot.
- */
-static TupleTableSlot *
-read_whole_row(CataloglessState *state, TupleTableSlot *slot, uint32 len)
-{
-	TupleDesc	desc = state->row_desc;
-	HeapTupleData tuple = {0};
-	HeapTupleHeader header;
-	Size		offset = offsetof(HeapTupleHeaderData, t_infomask2);
-
-	tuple.t_len = len + MINIMAL_TUPLE_OFFSET;
-	header = (HeapTupleHeader) row_buffer(state, tuple.t_len);
-	tuple.t_data = header;
-	memset(header, 0, offset);
-	HeapTupleHeaderSetDatumLength(header, tuple.t_len);
-	HeapTupleHeaderSetTypeId(header, desc->tdtypeid);
-	HeapTupleHeaderSetTypMod(header, desc->tdtypmod);
-	TempResultRead(state->store, (char *) header + offset, tuple.t_len - offset);
-	Assert(!HeapTupleHasExternal(&tuple));
-	heap_deform_tuple(&tuple, desc, slot->tts_values, slot->tts_isnull);
-	slot->tts_values[desc->natts] = PointerGetDatum(header);
-	slot->tts_isnull[desc->natts] = false;
-	return ExecStoreVirtualTuple(slot);
+	TempResultRead(state->store, &len, sizeof(len));
+	if (!len)
+		return NULL;
+	if (len < SizeofMinimalTupleHeader || len >= MaxAllocSize)
+		elog(ERROR, "invalid catalogless tuple length %u", len);
+	enlargeStringInfo(&state->buffer, len);
+	tuple = (MinimalTuple) state->buffer.data;
+	tuple->t_len = len;
+	TempResultRead(state->store, (char *) tuple + sizeof(len), len - sizeof(len));
+	return tuple;
 }
 
 static TupleTableSlot *
@@ -202,40 +159,41 @@ read_next(ScanState *ss)
 {
 	CataloglessState *state = (CataloglessState *) ss;
 	CustomScan *plan = (CustomScan *) ss->ps.plan;
-	int			vid = intVal(lsecond(plan->custom_private));
-	uint32		len;
 	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
+	MinimalTuple tuple;
 
 	Assert(ScanDirectionIsForward(ss->ps.state->es_direction));
 	ExecClearTuple(slot);
 	if (state->finished || !boolVal(lthird(plan->custom_private)))
 		return slot;
 	if (!state->store)
+		state->store = TempResultOpenReader(intVal(lsecond(plan->custom_private)));
+	tuple = read_row(state);
+	if (!tuple)
 	{
-		uint32		version;
-
-		state->store = TempResultOpenReader(vid);
-		TempResultRead(state->store, &version, sizeof(version));
-		if (version != CATALOGLESS_FORMAT_VERSION)
-			elog(ERROR, "invalid catalogless workfile version");
+		state->finished = true;
+		return slot;
 	}
-	TempResultRead(state->store, &len, sizeof(len));
-	if (len)
-	{
-		MinimalTuple tuple;
-
-		if (len < SizeofMinimalTupleHeader || !AllocSizeIsValid(len))
-			elog(ERROR, "invalid catalogless tuple length %u", len);
-		if (state->row_desc)
-			return read_whole_row(state, slot, len);
-		tuple = (MinimalTuple) row_buffer(state, len);
-		tuple->t_len = len;
-		TempResultRead(state->store, (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET,
-					   len - MINIMAL_TUPLE_DATA_OFFSET);
+	if (!state->whole_row)
 		return ExecStoreMinimalTuple(tuple, slot, false);
+
+	/* The extra virtual column holds a composite Datum for this scan cycle. */
+	{
+		TupleTableSlot *row = state->whole_row;
+		int			natts = row->tts_tupleDescriptor->natts;
+		MemoryContext old;
+
+		ExecStoreMinimalTuple(tuple, row, false);
+		slot_getallattrs(row);
+		memcpy(slot->tts_values, row->tts_values, natts * sizeof(Datum));
+		memcpy(slot->tts_isnull, row->tts_isnull, natts * sizeof(bool));
+		old = MemoryContextSwitchTo(ss->ps.ps_ExprContext->ecxt_per_tuple_memory);
+		slot->tts_values[natts] = ExecFetchSlotHeapTupleDatum(row);
+		MemoryContextSwitchTo(old);
+		slot->tts_isnull[natts] = false;
+		ExecClearTuple(row);
+		return ExecStoreVirtualTuple(slot);
 	}
-	state->finished = true;
-	return slot;
 }
 
 static bool
@@ -436,73 +394,29 @@ write_begin(CustomScanState *css, EState *estate, int eflags)
 	css->custom_ps = list_make1(child);
 }
 
-/*
- * Projected and virtual slots need a physical representation. Cloudberry's
- * heaptuple_form_to reports the required capacity on a short buffer.
- */
-static HeapTuple
-form_row(CataloglessState *state, TupleTableSlot *slot)
-{
-	TupleDesc	desc = state->entry->tupdesc;
-	uint32		size = state->row_capacity;
-	HeapTuple	tuple;
-
-	slot_getallattrs(slot);
-	tuple = heaptuple_form_to(desc, slot->tts_values, slot->tts_isnull,
-							  (HeapTuple) state->row, &size);
-	if (unlikely(!tuple))
-	{
-		HeapTuple	buffer = (HeapTuple) row_buffer(state, size);
-
-		tuple = heaptuple_form_to(desc, slot->tts_values, slot->tts_isnull,
-								  buffer, &size);
-		if (!tuple)
-			elog(ERROR, "catalogless tuple size changed during serialization");
-	}
-	return tuple;
-}
-
-/*
- * Only borrow a physical tuple while its slot is current. The stream copies
- * the payload before the child advances. A short physical tuple can have
- * missing attributes whose defaults belong to the source descriptor.
- */
+/* The stored row must survive changes to the source table and its TOAST data. */
 static void
 write_row(CataloglessState *state, TupleTableSlot *slot)
 {
 	TupleDesc	desc = state->entry->tupdesc;
-	HeapTuple	tuple = NULL;
-	bool		free_tuple = false;
+	bool		should_free;
+	MinimalTuple tuple = ExecFetchSlotMinimalTuple(slot, &should_free);
 
-	if (slot->tts_ops->get_minimal_tuple)
+	if (HeapTupleHeaderHasExternal(tuple) || HeapTupleHeaderGetNatts(tuple) != desc->natts)
 	{
-		MinimalTuple mtup = ExecFetchSlotMinimalTuple(slot, NULL);
+		HeapTuple	flat;
 
-		if (!HeapTupleHeaderHasExternal(mtup) &&
-			HeapTupleHeaderGetNatts(mtup) == desc->natts)
-		{
-			TempResultWriteTuple(state->store, mtup->t_len,
-								 (char *) mtup + MINIMAL_TUPLE_DATA_OFFSET);
-			return;
-		}
-	}
-	else if (slot->tts_ops->get_heap_tuple)
-		tuple = ExecFetchSlotHeapTuple(slot, false, NULL);
-	else
-		tuple = form_row(state, slot);
-
-	/* Never leave references to another table's TOAST storage in the file. */
-	if (!tuple || HeapTupleHasExternal(tuple) ||
-		HeapTupleHeaderGetNatts(tuple->t_data) != desc->natts)
-	{
+		if (should_free)
+			heap_free_minimal_tuple(tuple);
 		slot_getallattrs(slot);
-		tuple = toast_build_flattened_tuple(desc, slot->tts_values, slot->tts_isnull);
-		free_tuple = true;
+		flat = toast_build_flattened_tuple(desc, slot->tts_values, slot->tts_isnull);
+		tuple = minimal_tuple_from_heap_tuple(flat);
+		heap_freetuple(flat);
+		should_free = true;
 	}
-	TempResultWriteTuple(state->store, tuple->t_len - MINIMAL_TUPLE_OFFSET,
-						 (char *) tuple->t_data + offsetof(HeapTupleHeaderData, t_infomask2));
-	if (free_tuple)
-		heap_freetuple(tuple);
+	TempResultWriteTuple(state->store, tuple);
+	if (should_free)
+		heap_free_minimal_tuple(tuple);
 }
 
 static TupleTableSlot *
