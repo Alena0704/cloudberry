@@ -91,14 +91,6 @@ extern List *TempResultResolveDrop(DropStmt *stmt);
 extern void TempResultDiscard(void);
 extern void TempResultRemove(const char *name, int32 vid);
 
-/* Writer-owned name slots protect SQL parsed by other QEs in this session. */
-typedef struct SegmentName SegmentName;
-extern SegmentName *TempResultReserveName(const char *name);
-extern void TempResultSetNameVisible(SegmentName *slot, bool visible);
-extern void TempResultReleaseName(SegmentName *slot);
-extern bool TempResultHasSegmentName(const char *name);
-extern void TempResultCheckSegmentPlans(void);
-
 /* Backing files are immutable after publication. */
 extern void TempResultPublish(TempResultEntry *entry, int64 rowcount);
 extern void TempResultStorageInit(void);

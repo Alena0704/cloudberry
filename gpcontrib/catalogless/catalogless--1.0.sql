@@ -31,11 +31,6 @@ CREATE FUNCTION catalogless_discard_internal() RETURNS void
 AS 'MODULE_PATHNAME', 'catalogless_discard_internal'
 LANGUAGE C VOLATILE PARALLEL UNSAFE;
 
--- Register the name on segments outside a partial distribution policy.
-CREATE FUNCTION catalogless_reserve_internal(text, integer, integer, integer) RETURNS void
-AS 'MODULE_PATHNAME', 'catalogless_reserve_internal'
-LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
-
 CREATE FUNCTION catalogless_table_size_internal(text, integer, integer) RETURNS bigint
 AS 'MODULE_PATHNAME', 'catalogless_table_size_internal'
 LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;

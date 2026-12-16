@@ -158,19 +158,14 @@ example above and report a missing relation if there is no catalog match.
 A privilege check on that name says nothing about the catalogless table.
 The extension checks ownership when a query accesses a catalogless result.
 
-**SQL parsed on a segment.** Suppose a catalogless `stage` contains 7 and
-a replicated `public.stage` contains 99. With the default search path, the
-coordinator resolves `SELECT i FROM stage` to the catalogless table. The
-dispatched plan reads 7. A function running on a segment that issues its
-own `SELECT i FROM stage` through SPI gets an error (SQLSTATE `0A000`).
-The same applies to `pg_temp.stage` and the session's actual temp schema.
-
-A reused reader process can retain an earlier search path after `SET LOCAL`.
-While the catalogless name exists, a segment therefore rejects an unqualified
-reference even if `public` is first on its own search path. Use `public.stage`
-to read the catalog table where segment access is allowed. To work with
-catalogless rows, pass the column values to the function from the outer
-query. CTEs and query-local ephemeral named relations still take precedence.
+**SQL parsed on a segment.** Only the coordinator resolves catalogless
+names. A dispatched plan reads the intended result on the segments.
+A function running on a segment that issues its own SQL through SPI
+uses ordinary catalog lookup. If the catalogless table `stage` contains
+7 and a replicated `public.stage` contains 99, `SELECT i FROM stage`
+inside that function can return 99 or fail. This also applies to saved
+SPI plans. Pass the values from the outer query to the function. Qualify
+ordinary tables explicitly in segment-side SQL, including write targets.
 
 Use `CREATE TEMP TABLE IF NOT EXISTS` for conditional creation. Testing
 `to_regclass()` first can miss a catalogless table or find a permanent one.
@@ -215,12 +210,6 @@ workfile limits apply.
 On each segment, the workfile set belongs to the command that created
 the files. A failed CTAS releases its own files and leaves previously
 committed results charged.
-
-Each segment also tracks visible catalogless names by session. This separate
-directory has `gp_workfile_max_entries` slots. A name keeps its slot while
-a DROP can still be rolled back, and after `ON COMMIT DELETE ROWS` releases
-the files. If the policy uses only some segments, CTAS sends one additional
-command to register the name on the remaining segments.
 
 The extension reserves a shared path directory at startup on each instance,
 sized for `gp_workfile_max_entries` components. Each key contains the session
@@ -329,9 +318,7 @@ during analysis and inspects `pg_depend` for rules, policies and functions
 in the object access hook.
 
 When a binding changes, the coordinator calls `ResetPlanCache()` so a
-prepared statement resolves the original name again. Each segment writer
-also publishes name visibility by session and advances a shared counter.
-Segment executors check the counter before a function can reuse an SPI plan.
+prepared statement resolves the original name again.
 
 ## Regression tests
 
@@ -341,8 +328,8 @@ cluster with the matching server binaries on `PATH`. Install
 `gp_workfile_mgr` library for the accounting checks. The regression driver
 creates the extension in the test database.
 
-`catalogless_readonly` checks that direct, prepared and SPI writes cannot
-modify a result or a hidden catalog table. The session test covers
+`catalogless_readonly` checks that direct, prepared and coordinator-side SPI
+writes cannot modify a result or a hidden catalog table. The session test covers
 autocommit, prepared statements, savepoints, full rollback, all three commit
 actions, held cursors across commit, DISCARD with a live reader and rejection
 of user-issued PREPARE TRANSACTION. The workfile test checks retained byte

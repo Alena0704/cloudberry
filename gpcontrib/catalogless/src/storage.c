@@ -32,7 +32,6 @@
 #include "storage/shmem.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
-#include "utils/plancache.h"
 #include "utils/resowner.h"
 #include "utils/wait_event.h"
 #include "utils/workfile_mgr.h"
@@ -59,27 +58,6 @@ typedef struct StorePath
 	/* OpenTemporaryFile generates a short path relative to the data dir. */
 	char		path[256];
 } StorePath;
-
-/*
- * SPI can parse SQL on any QE.  Share the writer's name bindings separately
- * from the file directory, since ON COMMIT DELETE ROWS releases every file.
- * Only the writer holds a pointer across lock acquisitions.  It owns the
- * entry until the last rollback-capable identity for that name goes away.
- */
-typedef struct SegmentNameKey
-{
-	int32		session;
-	NameData	name;
-} SegmentNameKey;
-
-struct SegmentName
-{
-	SegmentNameKey key;
-	bool		visible;
-};
-
-static HTAB *segment_names;
-static pg_atomic_uint64 *name_versions;
 
 struct TempResultWriter
 {
@@ -118,9 +96,6 @@ request_storage(void)
 	/* Bound the directory on each segment independently of the session count. */
 	RequestAddinShmemSpace(hash_estimate_size(gp_workfile_max_entries,
 											  sizeof(StorePath)));
-	RequestAddinShmemSpace(hash_estimate_size(gp_workfile_max_entries,
-											  sizeof(SegmentName)));
-	RequestAddinShmemSpace(mul_size(MaxBackends, sizeof(pg_atomic_uint64)));
 	RequestNamedLWLockTranche("catalogless", 1);
 }
 
@@ -128,7 +103,6 @@ static void
 startup_storage(void)
 {
 	HASHCTL		ctl = {0};
-	bool		found;
 
 	if (prev_startup)
 		prev_startup();
@@ -139,16 +113,6 @@ startup_storage(void)
 	paths = ShmemInitHash("Catalogless workfile paths",
 						  gp_workfile_max_entries, gp_workfile_max_entries,
 						  &ctl, HASH_ELEM | HASH_BLOBS | HASH_FIXED_SIZE);
-	ctl.keysize = sizeof(SegmentNameKey);
-	ctl.entrysize = sizeof(SegmentName);
-	segment_names = ShmemInitHash("Catalogless segment names",
-								  gp_workfile_max_entries, gp_workfile_max_entries,
-								  &ctl, HASH_ELEM | HASH_BLOBS | HASH_FIXED_SIZE);
-	name_versions = ShmemInitStruct("Catalogless name versions",
-									mul_size(MaxBackends, sizeof(pg_atomic_uint64)), &found);
-	if (!found)
-		for (int i = 0; i < MaxBackends; i++)
-			pg_atomic_init_u64(&name_versions[i], 0);
 	paths_lock = &GetNamedLWLockTranche("catalogless")[0].lock;
 	LWLockRelease(AddinShmemInitLock);
 }
@@ -160,87 +124,6 @@ TempResultStorageInit(void)
 	shmem_request_hook = request_storage;
 	prev_startup = shmem_startup_hook;
 	shmem_startup_hook = startup_storage;
-}
-
-/*
- * Avoid resetting every session's SPI plans on every CREATE or DROP.
- * Sessions sharing a counter can cause extra invalidations, but name
- * lookup always compares the complete session ID and relation name.
- */
-static pg_atomic_uint64 *
-name_version(void)
-{
-	return &name_versions[(uint32) gp_session_id % MaxBackends];
-}
-
-/* Check before a dispatched plan can call a function using a saved SPI plan. */
-void
-TempResultCheckSegmentPlans(void)
-{
-	static uint64 seen;
-	uint64		current = pg_atomic_read_u64(name_version());
-
-	if (seen != current)
-	{
-		ResetPlanCache();
-		seen = current;
-	}
-}
-
-SegmentName *
-TempResultReserveName(const char *name)
-{
-	SegmentNameKey key = {gp_session_id};
-	SegmentName *slot;
-	bool		found;
-
-	namestrcpy(&key.name, name);
-	LWLockAcquire(paths_lock, LW_EXCLUSIVE);
-	slot = hash_search(segment_names, &key, HASH_ENTER_NULL, &found);
-	if (slot && !found)
-		slot->visible = false;
-	LWLockRelease(paths_lock);
-	if (!slot)
-		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_RESOURCES),
-						errmsg("catalogless segment name directory is full"),
-						errhint("Increase gp_workfile_max_entries.")));
-	if (found)
-		elog(ERROR, "duplicate catalogless segment name for session %d", gp_session_id);
-	return slot;
-}
-
-void
-TempResultSetNameVisible(SegmentName *slot, bool visible)
-{
-	LWLockAcquire(paths_lock, LW_EXCLUSIVE);
-	slot->visible = visible;
-	pg_atomic_fetch_add_u64(name_version(), 1);
-	LWLockRelease(paths_lock);
-}
-
-void
-TempResultReleaseName(SegmentName *slot)
-{
-	LWLockAcquire(paths_lock, LW_EXCLUSIVE);
-	hash_search(segment_names, &slot->key, HASH_REMOVE, NULL);
-	LWLockRelease(paths_lock);
-}
-
-bool
-TempResultHasSegmentName(const char *name)
-{
-	SegmentNameKey key = {gp_session_id};
-	SegmentName *slot;
-	bool		visible;
-
-	if (pg_atomic_read_u64(name_version()) == 0)
-		return false;
-	namestrcpy(&key.name, name);
-	LWLockAcquire(paths_lock, LW_SHARED);
-	slot = hash_search(segment_names, &key, HASH_FIND, NULL);
-	visible = slot && slot->visible;
-	LWLockRelease(paths_lock);
-	return visible;
 }
 
 static int32

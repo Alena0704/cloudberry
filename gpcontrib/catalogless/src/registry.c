@@ -67,18 +67,8 @@ typedef struct TempResultName
 {
 	char		name[NAMEDATALEN];
 	TempResultEntry *visible;
-	SegmentName *shared;
 	int			refs;			/* includes identities hidden by DROP */
 } TempResultName;
-
-/* Reuse the same reserved slot on rollback. Abort must not allocate. */
-static void
-set_visible(TempResultName *binding, TempResultEntry *entry)
-{
-	binding->visible = entry;
-	if (binding->shared)
-		TempResultSetNameVisible(binding->shared, entry != NULL);
-}
 
 /* Per-session state, all in TopMemoryContext */
 static HTAB *tempResultNames = NULL;
@@ -262,19 +252,14 @@ temp_namespace_first(const char *name)
 TempResultEntry *
 TempResultResolve(const RangeVar *rv)
 {
-	TempResultEntry *entry = NULL;
+	TempResultEntry *entry;
 
+	/* Segment-local SQL (including SPI) uses ordinary catalog lookup. */
 	if (Gp_role == GP_ROLE_EXECUTE)
-	{
-		if (!TempResultHasSegmentName(rv->relname))
-			return NULL;
-	}
-	else
-	{
-		entry = TempResultLookup(rv->relname);
-		if (!entry)
-			return NULL;
-	}
+		return NULL;
+	entry = TempResultLookup(rv->relname);
+	if (!entry)
+		return NULL;
 
 	if (rv->catalogname != NULL &&
 		strcmp(rv->catalogname, get_database_name(MyDatabaseId)) != 0)
@@ -285,20 +270,9 @@ TempResultResolve(const RangeVar *rv)
 		if (!isTempNamespace(LookupExplicitNamespace(rv->schemaname, true)))
 			return NULL;
 	}
-	else if (Gp_role != GP_ROLE_EXECUTE && !temp_namespace_first(rv->relname))
+	else if (!temp_namespace_first(rv->relname))
 		return NULL;
 
-	/*
-	 * A reused reader gang can have a different search_path after SET LOCAL.
-	 * Require an explicit catalog schema for ambiguous SPI references on
-	 * QEs. Only the coordinator can resolve a virtual name for dispatch.
-	 */
-	if (Gp_role == GP_ROLE_EXECUTE)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot resolve catalogless temp table \"%s\" in SQL parsed on a segment",
-						rv->relname),
-				 errhint("Pass the value from the outer query or specify the schema of the intended catalog relation.")));
 	return entry;
 }
 
@@ -421,7 +395,7 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	entry->rowcount = 0;
 	entry->end = 0;
 	entry->writer = NULL;
-	entry->creating = policy != NULL;
+	entry->creating = true;
 	entry->active_readers = 0;
 	entry->dropped = false;
 	TempResultRemember(entry, false);
@@ -431,16 +405,13 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	{
 		binding->refs = 0;
 		binding->visible = NULL;
-		binding->shared = NULL;
 	}
 	else if (binding->visible)
 		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
 						errmsg("relation \"%s\" already exists", name)));
 	binding->refs++;
 	entry->binding = binding;
-	if (!found && Gp_role == GP_ROLE_EXECUTE)
-		binding->shared = TempResultReserveName(name);
-	set_visible(binding, entry);
+	binding->visible = entry;
 
 	/* cached plans may have resolved this name to something else */
 	if (Gp_role != GP_ROLE_EXECUTE)
@@ -507,7 +478,7 @@ TempResultCheckCanDrop(const TempResultEntry *entry)
 
 /*
  * Resolve every DROP target on the QD before removing any entries.  Carry its
- * virtual id to all QEs, including the ones holding only a name reservation.
+ * virtual id to all QEs, including those outside the policy.
  * Zero marks an ordinary catalog object.  Keep the list parallel to objects.
  */
 List *
@@ -556,12 +527,10 @@ forget_entry(TempResultEntry *entry)
 
 		/* Undo may already have restored another identity with this name. */
 		if (binding->visible == entry)
-			set_visible(binding, NULL);
+			binding->visible = NULL;
 		Assert(binding->refs > 0);
 		if (--binding->refs == 0)
 		{
-			if (binding->shared)
-				TempResultReleaseName(binding->shared);
 			hash_search(tempResultNames, entry->name, HASH_REMOVE, NULL);
 		}
 		entry->binding = NULL;
@@ -580,7 +549,7 @@ hide_entry(TempResultEntry *entry)
 	TempResultRemember(entry, true);
 	have_changes = true;
 	Assert(entry->binding->visible == entry);
-	set_visible(entry->binding, NULL);
+	entry->binding->visible = NULL;
 	entry->dropped = true;
 	if (GetCurrentTransactionNestLevel() == 1 && !entry->committed)
 		forget_entry(entry);
@@ -641,7 +610,7 @@ restore_binding(TempResultEntry *entry, bool existed)
 	}
 	if (!entry->dropped)
 		return false;
-	set_visible(entry->binding, entry);
+	entry->binding->visible = entry;
 	entry->dropped = false;
 	return true;
 }

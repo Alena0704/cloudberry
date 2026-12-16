@@ -112,9 +112,7 @@ CataloglessExecutorStart(QueryDesc *desc, int eflags)
 	ListCell   *lc;
 	bool		needs_refresh = false;
 
-	if (Gp_role == GP_ROLE_EXECUTE)
-		TempResultCheckSegmentPlans();
-	else if (TempResultHasEntries())
+	if (Gp_role != GP_ROLE_EXECUTE && TempResultHasEntries())
 	{
 		exec_init_plan_tree_base(&context.base, original);
 		needs_refresh = has_read_plan((Node *) original->planTree, &context);

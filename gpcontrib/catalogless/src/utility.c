@@ -202,22 +202,7 @@ run_ctas(CreateTableAsStmt *ctas, const char *text, ParamListInfo params,
 	if (GpPolicyIsReplicated(policy))
 		count /= policy->numsegments;
 	if (Gp_role == GP_ROLE_DISPATCH)
-	{
-		/*
-		 * A later SPI query can run even on a segment outside this policy.
-		 * Install its name guard in the same distributed transaction.
-		 */
-		if (policy->numsegments < getgpsegmentCount())
-		{
-			char	   *command = psprintf("SELECT catalogless.catalogless_reserve_internal(%s, %d, %d, %d)",
-										quote_literal_cstr(entry->name), entry->vid,
-										policy->numsegments, (int) entry->oncommit);
-
-			CdbDispatchCommand(command, DF_CANCEL_ON_ERROR | DF_NEED_TWO_PHASE | DF_WITH_SNAPSHOT, NULL);
-			pfree(command);
-		}
 		TempResultPublish(entry, count);
-	}
 	if (qc)
 		SetQueryCompletion(qc, CMDTAG_SELECT, count);
 	FreeQueryDesc(desc);
@@ -237,28 +222,6 @@ check_writer_command(const char *name)
 		ActivePortal == NULL || ActivePortal->ddesc != NULL)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("%s is restricted to dispatched writer commands", name)));
-}
-
-/* No storage outside the policy. Use normal name, undo and ON COMMIT rules. */
-PG_FUNCTION_INFO_V1(catalogless_reserve_internal);
-Datum
-catalogless_reserve_internal(PG_FUNCTION_ARGS)
-{
-	int			nsegments = PG_GETARG_INT32(2);
-	OnCommitAction action = (OnCommitAction) PG_GETARG_INT32(3);
-
-	check_writer_command("catalogless_reserve_internal");
-	if (nsegments <= 0 || action < ONCOMMIT_NOOP || action > ONCOMMIT_DROP)
-		elog(ERROR, "invalid catalogless name reservation");
-	if (GpIdentity.segindex >= nsegments)
-	{
-		TupleDesc	desc = CreateTemplateTupleDesc(0);
-
-		TempResultRegister(text_to_cstring(PG_GETARG_TEXT_PP(0)),
-						   PG_GETARG_INT32(1), desc, NULL, action);
-		FreeTupleDesc(desc);
-	}
-	PG_RETURN_VOID();
 }
 
 PG_FUNCTION_INFO_V1(catalogless_drop_internal);
