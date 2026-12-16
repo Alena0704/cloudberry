@@ -39,6 +39,7 @@
 #include "catalogless.h"
 #include "cdb/cdbvars.h"
 #include "commands/dbcommands.h"
+#include "common/hashfn.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "nodes/plannodes.h"
@@ -59,19 +60,10 @@
 bool		catalogless_enabled = false;
 
 /*
- * A DROP under a savepoint hides an identity but keeps its name slot alive.
- * A replacement can use the same slot.  Restoring the previous binding on
- * abort must not allocate memory or depend on the order of the undo records.
+ * Keep a bounded secondary index on names. Entries stay linked during
+ * DROP, so rolling back a replacement never has to allocate a name slot.
  */
-typedef struct TempResultName
-{
-	char		name[NAMEDATALEN];
-	TempResultEntry *visible;
-	int			refs;			/* includes identities hidden by DROP */
-} TempResultName;
-
-/* Per-session state, all in TopMemoryContext */
-static HTAB *tempResultNames = NULL;
+static dlist_head *name_buckets;
 static HTAB *tempResultHash = NULL;
 static int32 tempResultIdCounter = 0;
 static bool tempResultXactCbRegistered = false;
@@ -86,18 +78,8 @@ typedef struct TempResultQueryRef
 	int32		vid;
 } TempResultQueryRef;
 
-/* First state seen by each subtransaction, kept outside its memory context. */
-typedef struct TempResultUndo
-{
-	SubTransactionId subid;
-	int32		vid;
-	bool		existed;
-} TempResultUndo;
-
-static List *tempResultUndo = NIL;
 static void TempResultSubXactCallback(SubXactEvent event,
 									  SubTransactionId mySubid, SubTransactionId parentSubid, void *arg);
-static void TempResultRemember(TempResultEntry *entry, bool existed);
 static TempResultEntry *TempResultFindId(int32 vid);
 
 static void TempResultXactCallback(XactEvent event, void *arg);
@@ -121,16 +103,9 @@ TempResultEnsureHash(void)
 									 16, &ctl, HASH_ELEM | HASH_CONTEXT | HASH_BLOBS);
 	}
 
-	if (tempResultNames == NULL)
-	{
-		HASHCTL		ctl = {0};
-
-		ctl.keysize = NAMEDATALEN;
-		ctl.entrysize = sizeof(TempResultName);
-		ctl.hcxt = TopMemoryContext;
-		tempResultNames = hash_create("catalogless temp result names",
-									  16, &ctl, HASH_ELEM | HASH_CONTEXT | HASH_STRINGS);
-	}
+	if (!name_buckets)
+		name_buckets = MemoryContextAllocZero(TopMemoryContext,
+											  TEMPRESULT_MAX_ENTRIES * sizeof(dlist_head));
 
 	if (!tempResultXactCbRegistered)
 	{
@@ -156,8 +131,6 @@ TempResultHasEntries(void)
 		hash_seq_init(&status, tempResultHash);
 		while ((entry = hash_seq_search(&status)) != NULL)
 			forget_entry(entry);
-		list_free_deep(tempResultUndo);
-		tempResultUndo = NIL;
 		have_changes = false;
 		ResetPlanCache();
 		return false;
@@ -165,18 +138,28 @@ TempResultHasEntries(void)
 	return true;
 }
 
-/*
- * Look up a catalogless temp table by name, ignoring the search path.
- */
+static inline dlist_head *
+name_bucket(const char *name)
+{
+	return &name_buckets[string_hash(name, NAMEDATALEN) % TEMPRESULT_MAX_ENTRIES];
+}
+
+/* Only one identity with a given name can be visible. */
 TempResultEntry *
 TempResultLookup(const char *name)
 {
-	TempResultName *binding;
+	dlist_iter	iter;
 
-	if (!TempResultHasEntries() || name == NULL)
+	if (!name || !TempResultHasEntries())
 		return NULL;
-	binding = hash_search(tempResultNames, name, HASH_FIND, NULL);
-	return binding ? binding->visible : NULL;
+	dlist_foreach(iter, name_bucket(name))
+	{
+		TempResultEntry *entry = dlist_container(TempResultEntry, name_link, iter.cur);
+
+		if (entry->drop_subid == InvalidSubTransactionId && strcmp(entry->name, name) == 0)
+			return entry;
+	}
+	return NULL;
 }
 
 static TempResultEntry *
@@ -203,7 +186,8 @@ TempResultLookupId(const char *name, int32 vid)
 {
 	TempResultEntry *entry = TempResultHasEntries() ? TempResultFindId(vid) : NULL;
 
-	if (entry == NULL || entry->dropped || strcmp(entry->name, name) != 0)
+	if (entry == NULL || entry->drop_subid != InvalidSubTransactionId ||
+		strcmp(entry->name, name) != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_TABLE),
 				 errmsg("catalogless temp table \"%s\" no longer exists", name),
@@ -322,7 +306,6 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 				   GpPolicy *policy, OnCommitAction oncommit)
 {
 	TempResultEntry *entry;
-	TempResultName *binding;
 	TupleDesc	tupdesc_copy;
 	GpPolicy   *policy_copy;
 	bool		found;
@@ -357,17 +340,16 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("user-defined collations are not supported in catalogless temp tables")));
 	}
-	if (policy)
-		for (int i = 0; i < policy->nattrs; i++)
-			if (policy->opclasses[i] >= FirstNormalObjectId)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("user-defined distribution operator classes are not supported in catalogless temp tables")));
+	for (int i = 0; i < policy->nattrs; i++)
+		if (policy->opclasses[i] >= FirstNormalObjectId)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("user-defined distribution operator classes are not supported in catalogless temp tables")));
 
 	/* allocate everything first, so a failure cannot leave a bogus entry */
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	tupdesc_copy = CreateTupleDescCopy(tupdesc);
-	policy_copy = policy ? GpPolicyCopy(policy) : NULL;
+	policy_copy = GpPolicyCopy(policy);
 	MemoryContextSwitchTo(oldcxt);
 
 	entry = (TempResultEntry *) hash_search(tempResultHash, &vid,
@@ -375,21 +357,21 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	if (found)
 	{
 		FreeTupleDesc(tupdesc_copy);
-		if (policy_copy)
-			pfree(policy_copy);
+		pfree(policy_copy);
 		ereport(ERROR,
 				(errcode(ERRCODE_DUPLICATE_TABLE),
 				 errmsg("relation \"%s\" already exists", name)));
 	}
 
 	strlcpy(entry->name, name, sizeof(entry->name));
-	entry->binding = NULL;
+	dlist_node_init(&entry->name_link);
 	entry->owner = GetUserId();
 	entry->vid = vid;
 	entry->tupdesc = tupdesc_copy;
 	entry->policy = policy_copy;
 	entry->oncommit = oncommit;
-	entry->committed = false;
+	entry->create_subid = GetCurrentSubTransactionId();
+	entry->drop_subid = InvalidSubTransactionId;
 	registry_session = gp_session_id;
 	have_changes = true;
 	entry->rowcount = 0;
@@ -397,21 +379,11 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	entry->writer = NULL;
 	entry->creating = true;
 	entry->active_readers = 0;
-	entry->dropped = false;
-	TempResultRemember(entry, false);
 
-	binding = hash_search(tempResultNames, entry->name, HASH_ENTER, &found);
-	if (!found)
-	{
-		binding->refs = 0;
-		binding->visible = NULL;
-	}
-	else if (binding->visible)
+	if (TempResultLookup(name))
 		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
 						errmsg("relation \"%s\" already exists", name)));
-	binding->refs++;
-	entry->binding = binding;
-	binding->visible = entry;
+	dlist_push_head(name_bucket(name), &entry->name_link);
 
 	/* cached plans may have resolved this name to something else */
 	if (Gp_role != GP_ROLE_EXECUTE)
@@ -422,7 +394,8 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 
 /*
  * Pin results on the QD for the entire executor lifetime.  A cursor can open
- * its segment files lazily, so tracking open local handles alone would let DROP remove files that the cursor still needs.
+ * its segment files lazily. Tracking only local handles would let DROP remove
+ * files that the cursor still needs.
  *
  * The query-context callback also runs if executor startup or execution fails
  * and ExecEnd is skipped.  Save the identity, not an entry pointer: transaction
@@ -521,37 +494,21 @@ forget_entry(TempResultEntry *entry)
 	GpPolicy   *policy = entry->policy;
 
 	TempResultCloseWriter(entry);
-	if (entry->binding)
-	{
-		TempResultName *binding = entry->binding;
-
-		/* Undo may already have restored another identity with this name. */
-		if (binding->visible == entry)
-			binding->visible = NULL;
-		Assert(binding->refs > 0);
-		if (--binding->refs == 0)
-		{
-			hash_search(tempResultNames, entry->name, HASH_REMOVE, NULL);
-		}
-		entry->binding = NULL;
-	}
-	if (tupdesc)
-		FreeTupleDesc(tupdesc);
-	if (policy)
-		pfree(policy);
+	if (!dlist_node_is_detached(&entry->name_link))
+		dlist_delete(&entry->name_link);
+	FreeTupleDesc(tupdesc);
+	pfree(policy);
 	hash_search(tempResultHash, &vid, HASH_REMOVE, NULL);
 }
 
-/* A committed identity can be restored even by a top-level ROLLBACK. */
+/* A result created and dropped in one subtransaction cannot reappear. */
 static void
 hide_entry(TempResultEntry *entry)
 {
-	TempResultRemember(entry, true);
+	Assert(entry->drop_subid == InvalidSubTransactionId);
 	have_changes = true;
-	Assert(entry->binding->visible == entry);
-	entry->binding->visible = NULL;
-	entry->dropped = true;
-	if (GetCurrentTransactionNestLevel() == 1 && !entry->committed)
+	entry->drop_subid = GetCurrentSubTransactionId();
+	if (entry->create_subid == entry->drop_subid)
 		forget_entry(entry);
 }
 
@@ -567,7 +524,7 @@ TempResultDiscard(void)
 	hash_seq_init(&status, tempResultHash);
 	while ((entry = hash_seq_search(&status)) != NULL)
 	{
-		if (!entry->dropped)
+		if (entry->drop_subid == InvalidSubTransactionId)
 		{
 			check_not_in_use(entry);
 			hide_entry(entry);
@@ -599,59 +556,63 @@ TempResultRemove(const char *name, int32 vid)
 		ResetPlanCache();
 }
 
-/* Only creation and removal change visibility. Files are immutable. */
-static bool
-restore_binding(TempResultEntry *entry, bool existed)
-{
-	if (!existed)
-	{
-		forget_entry(entry);
-		return true;
-	}
-	if (!entry->dropped)
-		return false;
-	entry->binding->visible = entry;
-	entry->dropped = false;
-	return true;
-}
-
 /*
- * XACT_EVENT_COMMIT runs after the WAL commit record.  Nothing on this
- * cleanup path may throw ERROR once the transaction has committed.
+ * RELEASE reparents both changes. ROLLBACK removes new identities and
+ * restores dropped ones, independently of the order of the hash scan.
+ * At top-level commit the WAL record is durable, so cleanup must not ERROR.
  */
 static void
-finish_changes(bool commit)
+finish_changes(bool commit, SubTransactionId subid, SubTransactionId parent)
 {
 	HASH_SEQ_STATUS status;
 	TempResultEntry *entry;
+	bool		top = parent == InvalidSubTransactionId;
 	bool		names_changed = false;
 
-	list_free_deep(tempResultUndo);
-	tempResultUndo = NIL;
 	if (!have_changes)
 		return;
 	hash_seq_init(&status, tempResultHash);
 	while ((entry = hash_seq_search(&status)) != NULL)
 	{
+		bool		created = entry->create_subid == subid;
+		bool		dropped = entry->drop_subid == subid;
+
+		if (!created && !dropped)
+			continue;
 		if (!commit)
 		{
-			names_changed |= restore_binding(entry, entry->committed);
-			continue;
+			if (created)
+				forget_entry(entry);
+			else
+				entry->drop_subid = InvalidSubTransactionId;
+			names_changed = true;
 		}
-		if (entry->dropped || entry->oncommit == ONCOMMIT_DROP)
+		else if (!top)
 		{
-			names_changed |= !entry->dropped;
+			if (created)
+				entry->create_subid = parent;
+			if (dropped)
+				entry->drop_subid = parent;
+			if (entry->create_subid == entry->drop_subid)
+				forget_entry(entry);
+		}
+		else if (dropped || entry->oncommit == ONCOMMIT_DROP)
+		{
+			names_changed |= !dropped;
 			forget_entry(entry);
-			continue;
 		}
-		if (entry->oncommit == ONCOMMIT_DELETE_ROWS)
+		else
 		{
-			TempResultCloseWriter(entry);
-			entry->rowcount = 0;
+			entry->create_subid = InvalidSubTransactionId;
+			if (entry->oncommit == ONCOMMIT_DELETE_ROWS)
+			{
+				TempResultCloseWriter(entry);
+				entry->rowcount = 0;
+			}
 		}
-		entry->committed = true;
 	}
-	have_changes = false;
+	if (top)
+		have_changes = false;
 	if (names_changed && Gp_role != GP_ROLE_EXECUTE)
 		ResetPlanCache();
 }
@@ -672,7 +633,7 @@ TempResultXactCallback(XactEvent event, void *arg)
 			/*
 			 * A writer QE receives a second command to finish its prepared
 			 * transaction. Both COMMIT PREPARED and ROLLBACK PREPARED commit
-			 * that command. Keep undo until the prepared XID has a decision.
+			 * that command. Keep both subids until the XID has a decision.
 			 */
 			if (have_changes)
 				prepared_xid = GetTopTransactionIdIfAny();
@@ -692,43 +653,15 @@ TempResultXactCallback(XactEvent event, void *arg)
 					TransactionIdDidCommit(prepared_xid);
 
 				prepared_xid = InvalidTransactionId;
-				finish_changes(committed);
+				finish_changes(committed, TopSubTransactionId, InvalidSubTransactionId);
 			}
 			break;
 		case XACT_EVENT_COMMIT:
-			finish_changes(true);
+			finish_changes(true, TopSubTransactionId, InvalidSubTransactionId);
 			break;
 		default:
 			break;
 	}
-}
-
-/* Remember whether the identity existed at the start of this savepoint. */
-static void
-TempResultRemember(TempResultEntry *entry, bool existed)
-{
-	SubTransactionId subid;
-	TempResultUndo *undo;
-	ListCell   *lc;
-	MemoryContext oldcxt;
-
-	if (GetCurrentTransactionNestLevel() == 1)
-		return;
-	subid = GetCurrentSubTransactionId();
-	foreach(lc, tempResultUndo)
-	{
-		undo = lfirst(lc);
-		if (undo->subid == subid && undo->vid == entry->vid)
-			return;
-	}
-	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-	undo = palloc(sizeof(TempResultUndo));
-	undo->subid = subid;
-	undo->vid = entry->vid;
-	Assert(!entry->dropped);
-	undo->existed = existed;
-	tempResultUndo = lappend(tempResultUndo, undo);
-	MemoryContextSwitchTo(oldcxt);
 }
 
 void
@@ -745,51 +678,6 @@ static void
 TempResultSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 						  SubTransactionId parentSubid, void *arg)
 {
-	ListCell   *lc;
-	bool		names_changed = false;
-
-	if (event != SUBXACT_EVENT_ABORT_SUB && event != SUBXACT_EVENT_COMMIT_SUB)
-		return;
-
-	foreach(lc, tempResultUndo)
-	{
-		TempResultUndo *undo = lfirst(lc);
-		TempResultEntry *entry;
-
-		if (undo->subid != mySubid)
-			continue;
-		if (event == SUBXACT_EVENT_COMMIT_SUB)
-		{
-			ListCell   *parentlc;
-			bool		parent_saved = false;
-
-			foreach(parentlc, tempResultUndo)
-			{
-				TempResultUndo *parent = lfirst(parentlc);
-
-				if (parent->subid == parentSubid && parent->vid == undo->vid)
-				{
-					parent_saved = true;
-					break;
-				}
-			}
-			if (parentSubid == TopSubTransactionId)
-			{
-				entry = TempResultFindId(undo->vid);
-				if (entry && entry->dropped && !entry->committed)
-					forget_entry(entry);
-			}
-			else if (!parent_saved)
-			{
-				undo->subid = parentSubid;
-				continue;
-			}
-		}
-		else if ((entry = TempResultFindId(undo->vid)) != NULL)
-			names_changed |= restore_binding(entry, undo->existed);
-		tempResultUndo = foreach_delete_current(tempResultUndo, lc);
-		pfree(undo);
-	}
-	if (names_changed && Gp_role != GP_ROLE_EXECUTE)
-		ResetPlanCache();
+	if (event == SUBXACT_EVENT_COMMIT_SUB || event == SUBXACT_EVENT_ABORT_SUB)
+		finish_changes(event == SUBXACT_EVENT_COMMIT_SUB, mySubid, parentSubid);
 }

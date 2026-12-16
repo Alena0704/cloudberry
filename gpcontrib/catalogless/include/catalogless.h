@@ -33,6 +33,7 @@
 
 #include "access/tupdesc.h"
 #include "catalog/gp_distribution_policy.h"
+#include "lib/ilist.h"
 #include "nodes/parsenodes.h"
 #include "nodes/extensible.h"
 #include "parser/parse_node.h"
@@ -58,15 +59,15 @@ typedef struct TempResultEntry
 {
 	int32		vid;			/* hash key: QD-assigned virtual id */
 	char		name[NAMEDATALEN];
-	struct TempResultName *binding; /* shared by hidden and visible identities */
+	dlist_node	name_link;		/* index includes rollback-capable identities */
 	Oid			owner;			/* creator; no catalog ACL exists */
 	TupleDesc	tupdesc;		/* result row descriptor */
 	GpPolicy   *policy;			/* distribution policy */
 	OnCommitAction oncommit;
-	bool		committed;		/* existed at transaction start */
+	SubTransactionId create_subid;	/* invalid after commit */
+	SubTransactionId drop_subid;	/* invalid while visible */
 	int64		rowcount;		/* QD: global row count; QE: local count */
 
-	bool		dropped;		/* hidden until commit, restorable on abort */
 	off_t		end;			/* local byte offset after the last marker */
 	TempResultWriter *writer;	/* present only on a writer QE or utility
 								 * backend */

@@ -195,10 +195,11 @@ SQL-standard function bodies cannot reference a session result.
 
 ## Storage and visibility
 
-The coordinator maintains separate hash tables for names and virtual IDs.
-Each name points to the visible result. Dropping a table inside a savepoint
-hides its ID, so a new table can reuse the name. Rollback restores the
-previous binding without allocating a new slot.
+Each result records the subtransaction that created it and the one that
+dropped it. A name lookup skips dropped results, so a replacement can use
+the same name. Releasing a savepoint transfers both changes to its parent.
+Rollback removes new results and clears the drop flags of older ones.
+The name index keeps these entries linked until cleanup.
 
 A writer on each participating segment owns one stream of inter-transaction
 temporary files. Each physical component is at most 1 GiB. Writers register

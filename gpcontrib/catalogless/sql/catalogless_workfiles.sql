@@ -44,6 +44,18 @@ SELECT count(*) = 40 AS nested_drop_restored FROM clw;
 DROP TABLE clw;
 RELEASE drop_outer;
 SELECT count(*) = 0 AS top_release_freed_set FROM clw_usage;
+-- After RELEASE, no savepoint can restore this short-lived replacement.
+SAVEPOINT local_create;
+CREATE TEMP TABLE clw WITH (catalogless) AS SELECT 1 AS id DISTRIBUTED REPLICATED;
+SAVEPOINT local_drop;
+DROP TABLE clw;
+RELEASE local_drop;
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM clw_usage) THEN
+    RAISE EXCEPTION 'unrestorable result still charged after RELEASE';
+  END IF;
+END $$;
+ROLLBACK TO local_create;
 COMMIT;
 RESET gp_workfile_limit_files_per_query;
 
