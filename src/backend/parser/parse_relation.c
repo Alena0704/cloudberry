@@ -110,6 +110,94 @@ static bool rte_visible_if_qualified(ParseState *pstate, RangeTblEntry *rte);
 static bool isQueryUsingTempRelation_walker(Node *node, void *context);
 
 
+/* Session-wide names must be visible to independent parser callers. */
+static dlist_head relation_hooks = DLIST_STATIC_INIT(relation_hooks);
+static bool resolving_relation = false;
+
+static void
+check_provider_change(void)
+{
+	if (resolving_relation)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot change relation providers during name resolution")));
+}
+
+void
+RegisterParseRelationHooks(ParseRelationHooks *hooks, Size size)
+{
+	check_provider_change();
+	if (size != sizeof(ParseRelationHooks))
+		elog(ERROR, "incompatible ParseRelationHooks size");
+	if (!hooks->resolveFrom)
+		elog(ERROR, "relation provider requires a name resolver");
+	if (!dlist_node_is_detached(&hooks->node))
+		elog(ERROR, "relation parser hooks already registered");
+	dlist_push_head(&relation_hooks, &hooks->node);
+}
+
+void
+unregister_parse_relation_hooks(ParseRelationHooks *hooks)
+{
+	check_provider_change();
+	if (dlist_node_is_detached(&hooks->node))
+		elog(ERROR, "relation parser hooks are not registered");
+	dlist_delete_from_thoroughly(&relation_hooks, &hooks->node);
+}
+
+static bool
+find_relation_provider(ParseState *pstate, const RangeVar *rv, Node **replacement)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &relation_hooks)
+	{
+		const ParseRelationHooks *hooks = dlist_container(ParseRelationHooks, node, iter.cur);
+		Node	   *item = NULL;
+
+		if (!hooks->resolveFrom(pstate, rv, replacement ? &item : NULL))
+			continue;
+
+		if (replacement)
+		{
+			if (!item || item == (const Node *) rv || IsA(item, Query))
+				elog(ERROR, "resolveFrom returned an invalid FROM item");
+			*replacement = item;
+		}
+		return true;
+	}
+	return false;
+}
+
+/*
+ * A resolver can recursively invoke the parser or throw an error.  Keep the
+ * list stable until the outermost traversal finishes. An enclosing handler
+ * can catch ERROR without aborting the transaction, so restore the guard
+ * here rather than relying on a transaction callback.
+ */
+bool
+lookupRelationProvider(ParseState *pstate, const RangeVar *rv, Node **replacement)
+{
+	bool		found;
+
+	if (dlist_is_empty(&relation_hooks))
+		return false;
+	if (resolving_relation)
+		return find_relation_provider(pstate, rv, replacement);
+
+	PG_TRY();
+	{
+		resolving_relation = true;
+		found = find_relation_provider(pstate, rv, replacement);
+	}
+	PG_FINALLY();
+	{
+		resolving_relation = false;
+	}
+	PG_END_TRY();
+	return found;
+}
+
 /*
  * refnameNamespaceItem
  *	  Given a possibly-qualified refname, look to see if it matches any visible

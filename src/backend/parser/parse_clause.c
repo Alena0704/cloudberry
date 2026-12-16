@@ -283,6 +283,14 @@ setTargetTable(ParseState *pstate, RangeVar *relation,
 				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
 						relation->relname)));
 
+	/* A provider must never redirect writes to a hidden catalog table. */
+	if (lookupRelationProvider(pstate, relation, NULL))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot modify relation \"%s\" provided by an extension",
+						relation->relname),
+				 parser_errposition(pstate, relation->location)));
+
 	/* Close old target; this could only happen for multi-action rules */
 	if (pstate->p_target_relation != NULL)
 		table_close(pstate->p_target_relation, NoLock);
@@ -668,6 +676,18 @@ transformRangeFunction(ParseState *pstate, RangeFunction *r)
 					qualified_name_list = stringToQualifiedNameList(strVal(&arg_val->val), NULL);
 					rel = makeRangeVarFromNameList(qualified_name_list);
 					rel->location = arg_val->location;
+
+					/*
+					 * forceDistRandom requires an actual relation.  Never
+					 * silently bypass a provider and scan a namesake.
+					 */
+					if (lookupRelationProvider(pstate, rel, NULL))
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("%s requires a catalog relation", GP_DIST_RANDOM_NAME),
+								 errdetail("Relation \"%s\" is provided by an extension.", rel->relname),
+								 errhint("Specify the schema of the intended catalog relation."),
+								 parser_errposition(pstate, rel->location)));
 
 					rte = addRangeTableEntry(pstate, rel, r->alias, false, true);
 
@@ -1284,9 +1304,15 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 		/* Check if it's a CTE or tuplestore reference */
 		nsitem = getNSItemForSpecialRelationTypes(pstate, rv);
 
-		/* if not found above, must be a table reference */
 		if (!nsitem)
+		{
+			Node	   *replacement;
+
+			if (lookupRelationProvider(pstate, rv, &replacement))
+				return transformFromClauseItem(pstate, replacement, top_nsitem, namespace);
+
 			nsitem = transformTableEntry(pstate, rv);
+		}
 
 		*top_nsitem = nsitem;
 		*namespace = list_make1(nsitem);

@@ -14,7 +14,47 @@
 #ifndef PARSE_RELATION_H
 #define PARSE_RELATION_H
 
+#include "lib/ilist.h"
 #include "parser/parse_node.h"
+
+/*
+ * Relation providers belong to a backend, so the same session names work in
+ * ordinary queries, SPI and other callers with independent ParseStates.
+ * Register a zero-initialized, backend-lifetime structure.  The most recent
+ * registration gets the first chance at each name.  Do not change the
+ * registry from a callback, delegate, or modify the input tree.
+ *
+ * resolveFrom is required.  For a FROM item, local CTEs and ENRs have
+ * priority.  Return false to decline or supply a fresh raw FROM item and
+ * return true.  The parser analyzes the item recursively, so avoid cycles.
+ * A NULL output requests only a name check (DML targets, gp_dist_random).
+ * The answer must be the same in both modes.
+ *
+ * A local ENR also hides a DML target, while a CTE does not.  A name
+ * claimed by a provider cannot be the target of a modifying statement.
+ *
+ * Providers run before catalog lookup.  Honor qualification, privileges,
+ * search_path and the position of pg_temp, including in SECURITY DEFINER
+ * code. Check for an earlier catalog relation before claiming a name.
+ * A replacement need not depend on the OID of the hidden relation.  Call
+ * ResetPlanCache() when names are added, removed or rebound, including on
+ * rollback, and when registration changes the meaning of cached queries.
+ */
+typedef struct ParseRelationHooks
+{
+	dlist_node	node;
+	bool		(*resolveFrom) (ParseState *pstate, const RangeVar *rv,
+								  Node **replacement);
+} ParseRelationHooks;
+
+/* Check the structure size before accessing any fields. */
+#define register_parse_relation_hooks(hooks) \
+	RegisterParseRelationHooks((hooks), sizeof(ParseRelationHooks))
+
+extern void RegisterParseRelationHooks(ParseRelationHooks *hooks, Size size);
+extern void unregister_parse_relation_hooks(ParseRelationHooks *hooks);
+extern bool lookupRelationProvider(ParseState *pstate, const RangeVar *rv,
+								   Node **replacement);
 
 #define ERRMSG_GP_WITH_COLUMNS_MISMATCH \
 	"specified number of columns in WITH query \"%s\" must not " \
