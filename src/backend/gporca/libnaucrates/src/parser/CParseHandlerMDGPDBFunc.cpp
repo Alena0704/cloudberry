@@ -110,29 +110,6 @@ CParseHandlerMDGPDBFunc::StartElement(const XMLCh *const,  // element_uri,
 			attrs, EdxltokenGPDBFuncStability, EdxltokenGPDBFunc);
 
 		m_func_stability = ParseFuncStability(xmlszStbl);
-
-		// Older dumps contain only functions executable anywhere.
-		const XMLCh *location = CDXLOperatorFactory::ExtractAttrValue(
-			attrs, EdxltokenGPDBFuncExecLocation, EdxltokenGPDBFunc, true);
-		if (nullptr != location)
-		{
-			if (XMLString::equals(location, CDXLTokens::XmlstrToken(
-											   EdxltokenGPDBFuncAllSegments)))
-			{
-				m_exec_location = IMDFunction::EfelAllSegments;
-			}
-			else if (XMLString::equals(location, CDXLTokens::XmlstrToken(
-													 EdxltokenGPDBFuncCoordinator)))
-			{
-				m_exec_location = IMDFunction::EfelCoordinator;
-			}
-			else
-			{
-				GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiDXLInvalidAttributeValue,
-					CDXLTokens::GetDXLTokenStr(EdxltokenGPDBFuncExecLocation)->GetBuffer(),
-					CDXLTokens::GetDXLTokenStr(EdxltokenGPDBFunc)->GetBuffer());
-			}
-		}
 	}
 	else if (0 == XMLString::compareString(
 					  CDXLTokens::XmlstrToken(EdxltokenGPDBFuncResultTypeId),
@@ -186,7 +163,7 @@ CParseHandlerMDGPDBFunc::EndElement(const XMLCh *const,	 // element_uri,
 		m_imd_obj = GPOS_NEW(m_mp) CMDFunctionGPDB(
 			m_mp, m_mdid, m_mdname, m_mdid_type_result, m_mdid_types_array,
 			m_returns_set, m_func_stability, m_is_strict, m_is_ndv_preserving,
-			m_is_allowed_for_PS, m_exec_location);
+			m_is_allowed_for_PS);
 
 		// deactivate handler
 		m_parse_handler_mgr->DeactivateHandler();

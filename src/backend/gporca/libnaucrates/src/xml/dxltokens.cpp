@@ -699,9 +699,6 @@ CDXLTokens::Init(CMemoryPool *mp)
 
 		{EdxltokenGPDBFunc, GPOS_WSZ_LIT("GPDBFunc")},
 		{EdxltokenGPDBFuncStability, GPOS_WSZ_LIT("Stability")},
-		{EdxltokenGPDBFuncExecLocation, GPOS_WSZ_LIT("ExecLocation")},
-		{EdxltokenGPDBFuncCoordinator, GPOS_WSZ_LIT("Coordinator")},
-		{EdxltokenGPDBFuncAllSegments, GPOS_WSZ_LIT("AllSegments")},
 		{EdxltokenGPDBFuncStable, GPOS_WSZ_LIT("Stable")},
 		{EdxltokenGPDBFuncImmutable, GPOS_WSZ_LIT("Immutable")},
 		{EdxltokenGPDBFuncVolatile, GPOS_WSZ_LIT("Volatile")},

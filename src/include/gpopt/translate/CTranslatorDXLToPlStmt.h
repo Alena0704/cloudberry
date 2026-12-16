@@ -122,9 +122,6 @@ private:
 	// is target table distributed, false when in non DML statements
 	BOOL m_is_tgt_tbl_distributed;
 
-	// Direct dispatch would skip some invocations of an all-segment TVF.
-	BOOL m_has_segment_tvf{false};
-
 	// list of result relations range table indexes for DML statements,
 	// or NULL for select queries
 	List *m_result_rel_list;

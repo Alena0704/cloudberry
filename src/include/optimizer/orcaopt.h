@@ -30,10 +30,10 @@
 #include "pg_config.h"
 
 
-typedef struct OptimizerOptions
+typedef struct OptimizerOptions 
 {
-	bool create_vectorization_plan;
-	bool create_parallel_plan;
+    bool create_vectorization_plan;
+    bool create_parallel_plan;
 } OptimizerOptions;
 
 

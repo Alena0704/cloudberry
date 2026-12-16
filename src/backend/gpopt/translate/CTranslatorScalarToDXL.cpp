@@ -1391,11 +1391,6 @@ CTranslatorScalarToDXL::TranslateFuncExprToDXL(
 				  type_modifier, func_expr->funcretset, static_cast<INT>(func_expr->funcformat), func_expr->funcvariadic));
 
 	const IMDFunction *md_func = m_md_accessor->RetrieveFunc(mdid_func);
-	if (IMDFunction::EfelAny != md_func->GetExecLocation())
-	{
-		GPOS_RAISE(gpdxl::ExmaDXL, gpdxl::ExmiQuery2DXLUnsupportedFeature,
-				   GPOS_WSZ_LIT("EXECUTE ON function outside FROM"));
-	}
 	if (IMDFunction::EfsVolatile == md_func->GetFuncStability())
 	{
 		ListCell *lc = nullptr;
