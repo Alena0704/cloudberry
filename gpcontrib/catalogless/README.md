@@ -175,10 +175,10 @@ SQL-standard function bodies cannot reference a session result.
 ## Storage and visibility
 
 Each result records the subtransaction that created it and the one that
-dropped it. A name lookup skips dropped results, so a replacement can use
-the same name. Releasing a savepoint transfers both changes to its parent.
-Rollback removes new results and clears the drop flags of older ones.
-The name index keeps these entries linked until cleanup.
+dropped it. Names are resolved by scanning the session registry and
+skipping dropped results, so a replacement can use the same name.
+Releasing a savepoint transfers both changes to its parent. Rollback
+removes new results and clears the drop flags of older ones.
 
 A writer on each participating segment owns one stream of inter-transaction
 temporary files. Each physical component is at most 1 GiB. Writers register

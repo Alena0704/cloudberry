@@ -33,7 +33,6 @@
 
 #include "access/tupdesc.h"
 #include "catalog/gp_distribution_policy.h"
-#include "lib/ilist.h"
 #include "nodes/parsenodes.h"
 #include "nodes/extensible.h"
 #include "parser/parse_node.h"
@@ -58,7 +57,6 @@ typedef struct TempResultEntry
 {
 	int32		vid;			/* hash key: QD-assigned virtual id */
 	char		name[NAMEDATALEN];
-	dlist_node	name_link;		/* index includes rollback-capable identities */
 	Oid			owner;			/* creator; no catalog ACL exists */
 	TupleDesc	tupdesc;		/* result row descriptor */
 	GpPolicy   *policy;			/* distribution policy */

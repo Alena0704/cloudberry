@@ -39,7 +39,6 @@
 #include "catalogless.h"
 #include "cdb/cdbvars.h"
 #include "commands/dbcommands.h"
-#include "common/hashfn.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "nodes/plannodes.h"
@@ -59,11 +58,6 @@
  */
 bool		catalogless_enabled = false;
 
-/*
- * Keep a bounded secondary index on names. Entries stay linked during
- * DROP, so rolling back a replacement never has to allocate a name slot.
- */
-static dlist_head *name_buckets;
 static HTAB *tempResultHash = NULL;
 static int32 tempResultIdCounter = 0;
 static bool tempResultXactCbRegistered = false;
@@ -103,10 +97,6 @@ TempResultEnsureHash(void)
 									 16, &ctl, HASH_ELEM | HASH_CONTEXT | HASH_BLOBS);
 	}
 
-	if (!name_buckets)
-		name_buckets = MemoryContextAllocZero(TopMemoryContext,
-											  TEMPRESULT_MAX_ENTRIES * sizeof(dlist_head));
-
 	if (!tempResultXactCbRegistered)
 	{
 		before_shmem_exit(TempResultExit, 0);
@@ -138,26 +128,26 @@ TempResultHasEntries(void)
 	return true;
 }
 
-static inline dlist_head *
-name_bucket(const char *name)
-{
-	return &name_buckets[string_hash(name, NAMEDATALEN) % TEMPRESULT_MAX_ENTRIES];
-}
-
-/* Only one identity with a given name can be visible. */
+/*
+ * Scan the bounded session registry. Dropped identities may share their
+ * names with visible replacements until the transaction ends.
+ */
 TempResultEntry *
 TempResultLookup(const char *name)
 {
-	dlist_iter	iter;
+	HASH_SEQ_STATUS status;
+	TempResultEntry *entry;
 
 	if (!name || !TempResultHasEntries())
 		return NULL;
-	dlist_foreach(iter, name_bucket(name))
+	hash_seq_init(&status, tempResultHash);
+	while ((entry = hash_seq_search(&status)) != NULL)
 	{
-		TempResultEntry *entry = dlist_container(TempResultEntry, name_link, iter.cur);
-
 		if (entry->drop_subid == InvalidSubTransactionId && strcmp(entry->name, name) == 0)
+		{
+			hash_seq_term(&status);
 			return entry;
+		}
 	}
 	return NULL;
 }
@@ -313,6 +303,9 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 
 	Assert(name != NULL);
 
+	if (TempResultLookup(name))
+		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
+						errmsg("relation \"%s\" already exists", name)));
 	TempResultEnsureHash();
 
 	if (hash_get_num_entries(tempResultHash) >= TEMPRESULT_MAX_ENTRIES)
@@ -364,7 +357,6 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	}
 
 	strlcpy(entry->name, name, sizeof(entry->name));
-	dlist_node_init(&entry->name_link);
 	entry->owner = GetUserId();
 	entry->vid = vid;
 	entry->tupdesc = tupdesc_copy;
@@ -378,11 +370,6 @@ TempResultRegister(const char *name, int32 vid, TupleDesc tupdesc,
 	entry->writer = NULL;
 	entry->creating = true;
 	entry->active_readers = 0;
-
-	if (TempResultLookup(name))
-		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE),
-						errmsg("relation \"%s\" already exists", name)));
-	dlist_push_head(name_bucket(name), &entry->name_link);
 
 	/* cached plans may have resolved this name to something else */
 	if (Gp_role != GP_ROLE_EXECUTE)
@@ -493,8 +480,6 @@ forget_entry(TempResultEntry *entry)
 	GpPolicy   *policy = entry->policy;
 
 	TempResultCloseWriter(entry);
-	if (!dlist_node_is_detached(&entry->name_link))
-		dlist_delete(&entry->name_link);
 	FreeTupleDesc(tupdesc);
 	pfree(policy);
 	hash_search(tempResultHash, &vid, HASH_REMOVE, NULL);
