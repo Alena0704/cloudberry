@@ -17,25 +17,34 @@ limitations under the License.
 
 # Catalogless temporary results
 
-Load `catalogless` through `shared_preload_libraries` on the coordinator
-and every segment, restart the cluster and run `CREATE EXTENSION catalogless`
-in the target database. The server must include the relation hook registry
-(`register_parse_relation_hooks`) and the MPP plan and workfile fixes.
-Build and install the server and module together on every node. Rebuild any
-other relation providers against the updated parser header.
+Use `catalogless` to materialize intermediate query results in one
+Cloudberry session. For example, an ETL job can split a large join into
+several statements and read the output of one stage in the next.
 
-To upgrade from versions 1.0 through 1.4, install the new binaries and SQL
-scripts on all nodes, restart the cluster and run the following command in
-each database that has the extension.
+Each result keeps its metadata in memory and its rows in segment workfiles.
+Creating and dropping a result adds no per-table rows to `pg_class`,
+`pg_attribute`, `pg_type` or `pg_depend` on the coordinator or segments.
+This avoids repeated catalog writes and the dead tuples that VACUUM would
+need to clean up. Installing the extension and initializing a temporary
+schema still create catalog objects. The regression tests check catalog
+entries. They do not measure VACUUM time or long-term catalog growth.
+
+## Installation
+
+Build the server and extension together on the coordinator and every
+segment. The server must include the relation provider API in
+`parser/parse_relation.h` and the MPP plan and workfile fixes.
+The normal `gpcontrib` build includes the module. To build and install it
+separately from a configured source tree, run
+`make -C gpcontrib/catalogless install`.
+
+Add `catalogless` to `shared_preload_libraries` on every instance, keeping
+any existing entries. Restart the cluster and run the following command
+in each database that will use the extension.
 
 ```sql
-ALTER EXTENSION catalogless UPDATE TO '1.5';
+CREATE EXTENSION catalogless;
 ```
-
-Version 1.5 restores `EXECUTE ON ANY` on the internal `catalogless_scan`
-function. Upgrade before using catalogless tables with the new server.
-Keeping the 1.4 declaration can cause planning errors for correlated
-queries.
 
 ## Lifetime
 
@@ -128,6 +137,9 @@ uses the default distribution rules. The parser rejects a trailing
 With the default search path, `FROM stage` reads the temporary table.
 With `search_path = public, pg_temp`, it reads `public.stage` first if
 that table exists. Use `pg_temp.stage` or `public.stage` to choose explicitly.
+When joining the two tables, give them distinct aliases. Qualify columns
+with the alias or table name. Three-part column references such as
+`pg_temp.stage.id` are unsupported.
 
 **A catalogless table has no relation OID.** Both `regclass` and
 `to_regclass()` search the catalogs. Assuming the default search path and
@@ -181,9 +193,18 @@ only the ordinary table aliased as `h`. An explicit call to the internal
 `catalogless_scan` function follows ordinary function semantics. An
 implicit `FOR UPDATE` on such a call acquires no row lock.
 
+To export rows, use `COPY (SELECT * FROM stage) TO STDOUT`. Direct
+`COPY stage`, indexes, statistics, `WITH NO DATA` and `CREATE TABLE AS EXECUTE`
+are unsupported. Stored definitions such as views, rules, policies and
+SQL-standard function bodies cannot reference a session result.
+
 ## Storage and visibility
 
-The coordinator remembers the visible identity and row descriptor in memory.
+The coordinator maintains separate hash tables for names and virtual IDs.
+Each name points to the visible result. Dropping a table inside a savepoint
+hides its ID, so a new table can reuse the name. Rollback restores the
+previous binding without allocating a new slot.
+
 A writer on each participating segment owns one stream of inter-transaction
 temporary files. Each physical component is at most 1 GiB. Writers register
 all components in one workfile set. The file layer keeps the bytes charged
@@ -231,13 +252,12 @@ workfile limits. The compact layout also wrote wide rows faster in the
 
 ### Transaction boundaries
 
-The registry records whether an identity existed at transaction start
-and at the first change in each savepoint. Rollback restores the previous
-name binding. During distributed two-phase commit, writers retain the files
-until the prepared transaction's outcome is known. Even if the command
-finishing that transaction fails, the writer follows the recorded status
-of the prepared transaction. Cloudberry rejects user-issued
-`PREPARE TRANSACTION` on the coordinator before the extension callback.
+During distributed two-phase commit, writers retain the files until the
+prepared transaction's outcome is known. If the command finishing that
+transaction fails, the writer checks the prepared transaction ID in the
+commit log before applying or undoing its changes. Cloudberry rejects
+user-issued `PREPARE TRANSACTION` on the coordinator before the extension
+callback.
 
 The session registry allows up to 1,024 identities including hidden entries
 retained for rollback. Results have no relation OID or per-result catalog
@@ -272,17 +292,64 @@ Catalogless disables direct dispatch during planning of reads and
 writes so other hooks see all participating segments. For example, Anser
 uses this set to count the producers of a runtime filter.
 
+## How a query reaches the files
+
+1. **Resolve the name.** At preload time the extension registers a
+   `ParseRelationHooks` provider. The parser checks visible CTEs and
+   query-local ephemeral named relations before consulting providers for a
+   `FROM` item. Providers run in reverse registration order. For an
+   unqualified name in the session registry, `temp_namespace_first()`
+   checks the effective search path for an earlier catalog relation.
+2. **Describe the columns.** For a match, `resolveFrom` supplies a new
+   `RangeFunction`. For example, `FROM stage AS s` with a single integer
+   column can become
+   `FROM catalogless.catalogless_scan(42, 'stage') AS s(id integer)`.
+   The virtual ID identifies the result even if the name is reused. The
+   original SQL tree stays intact for reanalysis. The extension caches
+   both successful and failed lookups of the marker function until the
+   function or its schema changes.
+3. **Choose the scan.** The marker declares `EXECUTE ON ANY`. The
+   PostgreSQL planner invokes `CataloglessSetRelPathlist`, which checks the
+   ID and tuple descriptor and supplies a custom path with the stored
+   distribution policy. The resulting `CataloglessRead` reads local files.
+   For a distributed input, filters that need parameters from the outer
+   query run above the Motion.
+4. **Execute the plan.** Before dispatch, the executor hook verifies the
+   ID and owner, pins each result and refreshes the empty-result flag in
+   a copy of the plan. A prepared scan can thus skip files released by
+   `ON COMMIT DELETE ROWS`. For CTAS, the utility hook wraps the source
+   plan in `CataloglessWrite`. Plain `EXPLAIN` shows the source plan without
+   registering a target. `EXPLAIN ANALYZE` rejects a catalogless CTAS.
+
+For modification targets and `gp_dist_random`, the parser requests only
+a name check. A match stops the operation before it opens a hidden catalog
+table. A CTE can hide a source name but cannot hide a modification target.
+The extension also rejects stored references to the marker. It checks views
+during analysis and inspects `pg_depend` for rules, policies and functions
+in the object access hook.
+
+When a binding changes, the coordinator calls `ResetPlanCache()` so a
+prepared statement resolves the original name again. Each segment writer
+also publishes name visibility by session and advances a shared counter.
+Segment executors check the counter before a function can reuse an SPI plan.
+
 ## Regression tests
 
-Run `make -C gpcontrib/catalogless installcheck` against the preloaded
-cluster with the usual regression modules installed. The session test covers
+Run `make -C gpcontrib/catalogless installcheck` against a preloaded test
+cluster with the matching server binaries on `PATH`. Install
+`gp_debug_numsegments` for partial distribution tests and the
+`gp_workfile_mgr` library for the accounting checks. The regression driver
+creates the extension in the test database.
+
+`catalogless_readonly` checks that direct, prepared and SPI writes cannot
+modify a result or a hidden catalog table. The session test covers
 autocommit, prepared statements, savepoints, full rollback, all three commit
 actions, held cursors across commit, DISCARD with a live reader and rejection
 of user-issued PREPARE TRANSACTION. The workfile test checks retained byte
 charges and cleanup after failed CTAS. The relation test exercises
 CTE shadowing, qualified names, MERGE, prepared SELECT after recreation
-and direct marker calls in stored definitions. The fallback test checks the
-planner and scan type for reads, joins and CTAS. It also checks that an
+and direct marker calls in stored definitions. `catalogless_orca` checks planner
+fallback and the scan type for reads, joins and CTAS. It also checks that an
 ordinary query can use GPORCA after a planning error.
 
 Run `make -C src/test/modules/test_parse_relation_hooks install installcheck`
