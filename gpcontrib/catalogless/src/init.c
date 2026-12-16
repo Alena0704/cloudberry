@@ -46,6 +46,8 @@ static object_access_hook_type previous_object_access;
  * Rule actions, policy expressions and SQL function bodies can bypass
  * post_parse_analyze_hook.  Their dependencies have already been recorded
  * at this point.  SnapshotSelf includes the current command's inserts.
+ * The planner replaces the marker before execution. Checking its body
+ * cannot prevent a stored (id, name) from binding to a later session.
  */
 static void
 catalogless_object_access(ObjectAccessType access, Oid classid, Oid objid,

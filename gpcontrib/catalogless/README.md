@@ -60,10 +60,9 @@ permanent table has the same name, qualify it explicitly to write to it.
 A superuser can enable creation with `SET catalogless.enable = on`. Disabling
 creation leaves existing results accessible. A CTAS with `WITH (catalogless)`
 requires the installed extension, the creation switch and permission to
-create temporary tables, even under `EXPLAIN` or `IF NOT EXISTS`. These
-checks run before the extension looks for a conflicting name or initializes
-the temporary schema. Ordinary CTAS and `WITH (catalogless=false)` still
-follow the normal creation rules.
+create temporary tables. These checks also run under `EXPLAIN` and precede
+the check for unsupported `IF NOT EXISTS` or a conflicting name.
+Ordinary CTAS and `WITH (catalogless=false)` follow normal creation rules.
 
 As with ordinary temporary tables, the default is **ON COMMIT PRESERVE ROWS**.
 To limit the lifetime to one transaction, specify **ON COMMIT DROP**.
@@ -190,6 +189,11 @@ across commits until the files close. Inter-transaction files use the
 database's default tablespace. The usual `temp_file_limit` and Cloudberry
 workfile limits apply.
 
+This requires `OpenTemporaryFile(true, ...)`. A `FileSet` would keep the
+data on disk after `BufFileClose()`, but closing its file descriptors
+releases both charges. Exporting a `BufFile` alone still leaves those
+descriptors subject to transaction cleanup.
+
 On each segment, the workfile set belongs to the command that created
 the files. A failed CTAS releases its own files and leaves previously
 committed results charged.
@@ -203,24 +207,15 @@ pins that version of the table until it closes or materializes its rows.
 
 ### Row storage and memory
 
-The version 1 stream starts with a version word. Each row has a length and
-the body of a flattened MinimalTuple with its leading padding omitted.
-A zero length ends the stream, even when the CTAS produced no rows.
-Rows can span I/O buffers and file components.
+The row stream stores each complete `MinimalTuple` once. Its first word
+gives the length in bytes. A zero length ends the stream, even for an
+empty result. Rows may span I/O buffers and file components.
 
-The scan slot borrows aligned, query-owned memory until the next clear.
-Whole-row references use the same storage for the composite Datum and its
-fields. Consumers retaining a row across calls must copy or materialize it.
-Writers copy self-contained heap and minimal tuples directly from the
-input slot. They reuse scratch space for projected rows and rebuild tuples
-with missing fields or external TOAST references. Scratch buffers grow to
-fit the largest row processed by that node and survive rescans.
-
-An experimental layout stored aligned tuples in 256 KiB blocks. It sped up
-scans of narrow rows, but a pair of integers took 24 bytes per row versus
-18 in the current stream on the test platform. The extra bytes count toward
-workfile limits. The compact layout also wrote wide rows faster in the
-[stream benchmark](#stream-benchmark), so the extension keeps version 1.
+The writer flattens external TOAST values and fills missing attributes
+before storing a tuple. The reader reuses an aligned buffer and lends the
+tuple to the scan slot until the next clear. Whole-row expressions such as
+`row_to_json(s)` use the executor's composite Datum conversion in per-tuple
+memory. Consumers retaining a row must copy or materialize it.
 
 ### Transaction boundaries
 
@@ -298,7 +293,9 @@ a name check. A match stops the operation before it opens a hidden catalog
 table. A CTE can hide a source name but cannot hide a modification target.
 The extension also rejects stored references to the marker. It checks views
 during analysis and inspects `pg_depend` for rules, policies and functions
-in the object access hook.
+in the object access hook. A saved call could match another session's
+result with the same virtual ID and name. The planner replaces the call
+with a custom scan before the function body can check it.
 
 When a binding changes, the coordinator calls `ResetPlanCache()` so a
 prepared statement resolves the original name again.
@@ -353,10 +350,4 @@ and prints medians to stderr. JSON contains the individual samples. It times
 aggregates, CTAS from a heap, CTAS with a projection and a copy from another
 catalogless result. Source setup and DROP are outside the measured interval.
 
-Each active stream has a buffer of `BLCKSZ` bytes by default. To compare
-32, 128, 256 and 1024 KiB, rebuild the module from clean objects for each
-size. For example, pass `COPT=-DCATALOGLESS_BUFFER_SIZE=131072` on the
-`make` command line for 128 KiB.
-Install the same build on all nodes and restart the test cluster between
-runs. Keep the datasets and server settings fixed and repeat in reverse
-order to check for drift.
+Row streams use a buffer of `BLCKSZ` bytes.

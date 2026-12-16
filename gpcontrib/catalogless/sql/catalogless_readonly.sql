@@ -41,7 +41,7 @@ ROLLBACK TO writes;
 WITH changed AS (INSERT INTO ci VALUES (5) RETURNING id) SELECT * FROM changed;
 ROLLBACK TO writes;
 RELEASE writes;
--- Static and dynamic SPI must enforce the same rule.
+-- Coordinator-side SPI must enforce the same rule for static and dynamic SQL.
 DO $$
 BEGIN
   BEGIN
