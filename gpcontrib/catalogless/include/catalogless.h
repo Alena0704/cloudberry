@@ -120,7 +120,6 @@ extern int32 TempResultAssignId(void);
 extern void TempResultCheckCanDrop(const TempResultEntry *entry);
 extern void TempResultAcquireRef(const char *name, int32 vid, MemoryContext context);
 extern void CataloglessRegisterScanMethods(void);
-extern bool CataloglessIsRTE(RangeTblEntry *rte, int32 *vid, char **name);
 extern TempResultEntry *CataloglessRTEEntry(RangeTblEntry *rte);
 extern void CataloglessRegisterParser(void);
 extern PlannedStmt *CataloglessPlanner(Query *, const char *, int, ParamListInfo, OptimizerOptions *);
@@ -128,7 +127,6 @@ extern void CataloglessSetRelPathlist(PlannerInfo *, RelOptInfo *, Index, RangeT
 extern void CataloglessExecutorStart(QueryDesc *, int);
 extern void CataloglessProcessUtility(PlannedStmt *, const char *, bool, ProcessUtilityContext,
 									  ParamListInfo, QueryEnvironment *, DestReceiver *, QueryCompletion *);
-extern CustomScan *CataloglessMakeReader(TempResultEntry *, Index, Var *);
 extern CustomScan *CataloglessMakeWriter(Plan *, TempResultEntry *);
 extern List *CataloglessPackDesc(TupleDesc desc);
 extern TupleDesc CataloglessUnpackDesc(List *data);

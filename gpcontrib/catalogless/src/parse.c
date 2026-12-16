@@ -112,48 +112,34 @@ is_scan_marker(Node *node)
 	return IsA(node, FuncExpr) && ((FuncExpr *) node)->funcid == CataloglessScanFunction();
 }
 
-bool
-CataloglessIsRTE(RangeTblEntry *rte, int32 *vid, char **name)
-{
-	RangeTblFunction *rtfunc;
-	FuncExpr   *func;
-	Const	   *arg;
-
-	if (rte->rtekind != RTE_FUNCTION || rte->funcordinality || list_length(rte->functions) != 1)
-		return false;
-	rtfunc = linitial_node(RangeTblFunction, rte->functions);
-	if (!is_scan_marker(rtfunc->funcexpr))
-		return false;
-	func = (FuncExpr *) rtfunc->funcexpr;
-	if (list_length(func->args) != 2 ||
-		!IsA(linitial(func->args), Const) || !IsA(lsecond(func->args), Const))
-		return false;
-	arg = linitial_node(Const, func->args);
-	if (arg->constisnull || arg->consttype != INT4OID ||
-		lsecond_node(Const, func->args)->constisnull ||
-		lsecond_node(Const, func->args)->consttype != TEXTOID)
-		return false;
-	if (vid)
-		*vid = DatumGetInt32(arg->constvalue);
-	if (name)
-		*name = TextDatumGetCString(lsecond_node(Const, func->args)->constvalue);
-	return true;
-}
-
 TempResultEntry *
 CataloglessRTEEntry(RangeTblEntry *rte)
 {
 	TempResultEntry *entry;
 	RangeTblFunction *rtfunc;
-	int32		vid;
-	char	   *name;
+	FuncExpr   *func;
+	Const	   *id;
+	Const	   *name;
 	int			i;
 
-	if (!CataloglessIsRTE(rte, &vid, &name))
+	if (rte->rtekind != RTE_FUNCTION || rte->funcordinality || list_length(rte->functions) != 1)
 		return NULL;
-	/* The original name is separate from the user-supplied SQL alias. */
-	entry = TempResultLookupId(name, vid);
 	rtfunc = linitial_node(RangeTblFunction, rte->functions);
+	if (!is_scan_marker(rtfunc->funcexpr))
+		return NULL;
+	func = (FuncExpr *) rtfunc->funcexpr;
+	if (list_length(func->args) != 2 ||
+		!IsA(linitial(func->args), Const) || !IsA(lsecond(func->args), Const))
+		return NULL;
+	id = linitial_node(Const, func->args);
+	name = lsecond_node(Const, func->args);
+	if (id->constisnull || id->consttype != INT4OID ||
+		name->constisnull || name->consttype != TEXTOID)
+		return NULL;
+
+	/* The original name is separate from the user-supplied SQL alias. */
+	entry = TempResultLookupId(TextDatumGetCString(name->constvalue),
+							   DatumGetInt32(id->constvalue));
 	/*
 	 * A caller can name the SQL marker function directly: reject false
 	 * rowtypes.

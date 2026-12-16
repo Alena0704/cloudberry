@@ -54,7 +54,7 @@ DECLARE
   plan text := '';
   matched bigint;
   small bigint;
-  use_orca boolean;
+  optimizer_on boolean;
 BEGIN
   FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || source LOOP
     plan := plan || line || E'\n';
@@ -62,14 +62,14 @@ BEGIN
   IF plan NOT LIKE '%Motion 2:3%' OR plan NOT LIKE '%Anser Bloom Producer%' THEN
     RAISE EXCEPTION 'expected two producers with direct dispatch, got %', plan;
   END IF;
-  FOREACH use_orca IN ARRAY ARRAY[false, true] LOOP
-    EXIT WHEN use_orca AND gp_opt_version() LIKE '%without ORCA%';
-    PERFORM set_config('optimizer', use_orca::text, true);
+  FOREACH optimizer_on IN ARRAY ARRAY[false, true] LOOP
+    EXIT WHEN optimizer_on AND gp_opt_version() LIKE '%without ORCA%';
+    PERFORM set_config('optimizer', optimizer_on::text, true);
     plan := '';
     FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || mixed LOOP
       plan := plan || line || E'\n';
     END LOOP;
-    IF (use_orca AND plan NOT LIKE '%Optimizer: GPORCA%') OR
+    IF plan NOT LIKE '%Optimizer: Postgres query optimizer%' OR
        plan NOT LIKE '%Anser Bloom Producer%' OR
        plan NOT LIKE '%Anser Bloom Consumer%' OR plan NOT LIKE '%CataloglessRead%' THEN
       RAISE EXCEPTION 'expected a mixed Anser and catalogless plan, got %', plan;

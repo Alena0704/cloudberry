@@ -266,8 +266,8 @@ read_rescan(CustomScanState *css)
 	ExecScanReScan(&css->ss);
 }
 
-CustomScan *
-CataloglessMakeReader(TempResultEntry *entry, Index rti, Var *whole_row)
+static CustomScan *
+make_reader(TempResultEntry *entry, Index rti, Var *whole_row)
 {
 	CustomScan *scan = makeNode(CustomScan);
 	int			i;
@@ -313,7 +313,7 @@ read_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
 		if (IsA(var, Var) && var->varno == rel->relid && var->varattno == 0)
 			whole_row = var;
 	}
-	scan = CataloglessMakeReader(entry, rel->relid, whole_row);
+	scan = make_reader(entry, rel->relid, whole_row);
 	scan->scan.plan.targetlist = tlist;
 	scan->scan.plan.qual = quals;
 	list_free(vars);
@@ -335,9 +335,9 @@ CataloglessSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTb
 	policy = entry->policy;
 
 	/*
-	 * Older installations still declare EXECUTE ON ANY. In that case the
-	 * planner leaves correlated filters here. Move them above the Motion
-	 * just as core does for the EXECUTE ON ALL SEGMENTS marker.
+	 * The marker is EXECUTE ON ANY. Once we replace the function path
+	 * with a distributed scan, apply correlated filters above the Motion
+	 * where the outer query's parameters are available.
 	 */
 	if (!GpPolicyIsEntry(policy))
 	{

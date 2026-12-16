@@ -18,7 +18,8 @@ OBJS = src/init.o src/nodes.o src/registry.o src/storage.o src/parse.o \
 	src/scan.o src/execution.o src/utility.o
 EXTENSION = catalogless
 DATA = catalogless--1.0.sql catalogless--1.0--1.1.sql \
-	catalogless--1.1--1.2.sql catalogless--1.2--1.3.sql catalogless--1.3--1.4.sql
+	catalogless--1.1--1.2.sql catalogless--1.2--1.3.sql catalogless--1.3--1.4.sql \
+	catalogless--1.4--1.5.sql
 PGFILEDESC = "catalogless - session-local distributed temporary results"
 PG_CPPFLAGS = -I$(srcdir)/include
 REGRESS = catalogless_extension catalogless_temp catalogless_security catalogless_insert \
