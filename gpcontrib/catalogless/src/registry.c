@@ -227,6 +227,33 @@ TempResultLookupId(const char *name, int32 vid)
 }
 
 /*
+ * Only check the effective search path after finding a session result.
+ * An ordinary relation in an earlier schema takes precedence over pg_temp.
+ */
+static bool
+temp_namespace_first(const char *name)
+{
+	List	   *path = fetch_search_path(true);
+	ListCell   *lc;
+	bool		visible = false;
+
+	foreach(lc, path)
+	{
+		Oid			nsp = lfirst_oid(lc);
+
+		if (isTempNamespace(nsp))
+		{
+			visible = true;
+			break;
+		}
+		if (OidIsValid(get_relname_relid(name, nsp)))
+			break;
+	}
+	list_free(path);
+	return visible;
+}
+
+/*
  * Resolve a RangeVar as a reference to a catalogless temp table.
  *
  * Both pg_temp and the actual name of this session's temporary schema are
@@ -258,15 +285,8 @@ TempResultResolve(const RangeVar *rv)
 		if (!isTempNamespace(LookupExplicitNamespace(rv->schemaname, true)))
 			return NULL;
 	}
-	else if (Gp_role != GP_ROLE_EXECUTE)
-	{
-		Oid			temp,
-					toast;
-
-		GetTempNamespaceState(&temp, &toast);
-		if (!RelationNameIsVisible(rv->relname, temp))
-			return NULL;
-	}
+	else if (Gp_role != GP_ROLE_EXECUTE && !temp_namespace_first(rv->relname))
+		return NULL;
 
 	/*
 	 * A reused reader gang can have a different search_path after SET LOCAL.
